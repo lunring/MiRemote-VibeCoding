@@ -69,7 +69,7 @@ npm run tauri:build
 
 | 项目 | 作者 | 地址 | 上游许可状态 |
 | --- | --- | --- | --- |
-| Voice VibeCoding（Rust/Tauri Windows） | mwlt | [GitHub](https://github.com/mwlt/Voice_VibeCoding) · [Gitee](https://gitee.com/mwlt/remote-voice-vibe-coding) | 上游未附 `LICENSE`，以作者声明为准 |
+| Voice VibeCoding（Rust/Tauri Windows） | mwlt | [GitHub](https://github.com/mwlt/Voice_VibeCoding) · [Gitee](https://gitee.com/mwlt/remote-voice-vibe-coding) | MIT License（`Copyright (c) 2026 mwlt`，上游仓库已于 2026-08-28 附 `LICENSE`） |
 | remote-bridge-hub（Python Windows） | xxb26553663-star | [GitHub](https://github.com/xxb26553663-star/remote-bridge-hub) | GNU GPL v3 |
 | open-voice-bridge（Apple macOS） | nijez | [GitHub](https://github.com/nijez/open-voice-bridge) | GNU GPL v3 |
 | Nexus-Prime（Rust Windows） | LightyearXizIl | [GitHub](https://github.com/LightyearXizIl/Nexus-Prime) | MIT |
@@ -83,5 +83,6 @@ MIT 授权只覆盖本项目自有代码和修改。上游代码、第三方库�
 各自许可证或版权声明约束，不因本项目采用 MIT 而改变。完整范围与来源见
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-其中，`mwlt/Voice_VibeCoding` 上游目前未附 `LICENSE`；涉及该上游的内容仍以原作者的
-版权与授权声明为准，不包含在本项目自有源码的 MIT 再授权范围内。
+其中，`mwlt/Voice_VibeCoding` 上游自 2026-08-28 起同样采用 MIT License
+（`Copyright (c) 2026 mwlt`）；涉及该上游的内容按上游 MIT 授权执行，再分发时
+须同时保留上游的版权与许可声明。

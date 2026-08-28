@@ -8,7 +8,7 @@ MiRemote-VibeCoding 项目自有源码采用 [MIT License](LICENSE)。该许可�
 
 | 项目 | 作者 | 来源 | 许可或版权状态 |
 | --- | --- | --- | --- |
-| Voice VibeCoding | mwlt | [GitHub](https://github.com/mwlt/Voice_VibeCoding) / [Gitee](https://gitee.com/mwlt/remote-voice-vibe-coding) | 上游未附 `LICENSE`；相关内容的版权及授权以原作者声明为准，不适用本项目的 MIT 授权 |
+| Voice VibeCoding | mwlt | [GitHub](https://github.com/mwlt/Voice_VibeCoding) / [Gitee](https://gitee.com/mwlt/remote-voice-vibe-coding) | MIT License（上游仓库已于 2026-08-28 附 `LICENSE`，`Copyright (c) 2026 mwlt`） |
 | remote-bridge-hub | xxb26553663-star | [GitHub](https://github.com/xxb26553663-star/remote-bridge-hub) | GNU General Public License v3.0 |
 | open-voice-bridge | nijez | [GitHub](https://github.com/nijez/open-voice-bridge) | GNU General Public License v3.0 |
 | Nexus-Prime | LightyearXizIl | [GitHub](https://github.com/LightyearXizIl/Nexus-Prime) | MIT License |
