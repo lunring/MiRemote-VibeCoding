@@ -152,6 +152,11 @@ pub fn run() {
                         if runtime.running.load(std::sync::atomic::Ordering::SeqCst) {
                             return;
                         }
+                        // 用户已在启动窗口内点过「断开」：不得 clear_stop 强行拉回连接
+                        if runtime.user_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            log::info!("auto-connect skipped: user requested stop");
+                            return;
+                        }
                         let cfg = config_manager.get_device_config("xiaomi").ok();
                         let retry = std::time::Duration::from_secs_f32(
                             cfg.as_ref().map(|c| c.retry_delay).unwrap_or(3.0).max(0.5),

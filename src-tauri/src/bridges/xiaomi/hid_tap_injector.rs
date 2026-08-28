@@ -159,7 +159,14 @@ fn windows_launch_or_inject(pid: u32) -> Result<bool, String> {
     };
     let code = result.0 as isize;
     if code <= 32 {
-        return Err(format!("ShellExecuteW failed code={code}"));
+        // 用户在 UAC 弹窗点「否」时 ShellExecuteW 返回 ≤32 且 GetLastError()==ERROR_CANCELLED。
+        // 必须与其它失败区分：hub 对 declined 不再重试，否则每 2s 重弹一次 UAC。
+        let last_err = unsafe { windows::Win32::Foundation::GetLastError() };
+        if last_err == windows::Win32::Foundation::ERROR_CANCELLED {
+            injector_log("ShellExecuteW runas declined by user");
+            return Ok(false);
+        }
+        return Err(format!("ShellExecuteW failed code={code} err={last_err:?}"));
     }
     Ok(true)
 }
@@ -287,10 +294,19 @@ fn inject_library(pid: u32, dll_path: &Path) -> Result<(), String> {
             return Err(format!("WriteProcessMemory: {:?}", write.err()));
         }
 
-        let kernel = GetModuleHandleW(windows::core::w!("kernel32.dll"))
-            .map_err(|e| format!("GetModuleHandleW: {e}"))?;
-        let load_library = GetProcAddress(kernel, s!("LoadLibraryW"))
-            .ok_or_else(|| "GetProcAddress(LoadLibraryW) failed".to_string())?;
+        let kernel = match GetModuleHandleW(windows::core::w!("kernel32.dll")) {
+            Ok(k) => k,
+            Err(e) => {
+                let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+                let _ = CloseHandle(process);
+                return Err(format!("GetModuleHandleW: {e}"));
+            }
+        };
+        let Some(load_library) = GetProcAddress(kernel, s!("LoadLibraryW")) else {
+            let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+            let _ = CloseHandle(process);
+            return Err("GetProcAddress(LoadLibraryW) failed".into());
+        };
 
         let thread = CreateRemoteThread(
             process,

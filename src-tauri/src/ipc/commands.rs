@@ -65,6 +65,10 @@ async fn start_xiaomi_bridge(
     if runtime.running.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("小米桥接已在运行".into());
     }
+    // 用户显式启动：清除「用户主动断开」标记，auto-connect 不再跳过
+    runtime
+        .user_stop
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     runtime.clear_stop();
     runtime
         .running
@@ -74,15 +78,21 @@ async fn start_xiaomi_bridge(
     let retry = std::time::Duration::from_secs_f32(config.retry_delay.max(0.5));
     let configured = config.bluetooth_address.clone();
 
-    let runtime = Arc::clone(&runtime);
+    let worker_runtime = Arc::clone(&runtime);
     let app_handle = app.clone();
 
-    std::thread::Builder::new()
+    let spawn_result = std::thread::Builder::new()
         .name("xiaomi-worker".into())
         .spawn(move || {
-            xiaomi_reconnect_loop(app_handle, runtime, configured, retry);
-        })
-        .map_err(|e| format!("启动小米 worker 失败: {e}"))?;
+            xiaomi_reconnect_loop(app_handle, worker_runtime, configured, retry);
+        });
+    if let Err(e) = spawn_result {
+        // spawn 失败必须回滚 running，否则后续 start/restart 永远报「已在运行」
+        runtime
+            .running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        return Err(format!("启动小米 worker 失败: {e}"));
+    }
 
     let _ = state; // 状态由 worker 更新
     Ok(())
@@ -209,6 +219,10 @@ pub async fn stop_bridge(
     if bt == BridgeType::Xiaomi {
         if let Some(runtime) = app.try_state::<Arc<XiaomiRuntime>>() {
             runtime.request_stop();
+            // 记录用户主动断开：启动竞态窗口内 auto-connect 不得清掉 stop 重新拉起
+            runtime
+                .user_stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
     state.update_status(bt, BridgeStatus::Disconnected);

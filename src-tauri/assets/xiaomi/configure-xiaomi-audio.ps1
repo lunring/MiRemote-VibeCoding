@@ -13,6 +13,7 @@ $ExpectedZipSha256 = "b950e39f01af1d04ea623c8f6d8eb9b6ea5c477c637295fabf20631c85
 $StateRoot = Join-Path $env:LOCALAPPDATA "2655AI\BridgeAudio\XiaomiRemoteBridge"
 $DriverRoot = Join-Path $StateRoot "VB-CABLE"
 $PreviousMicFile = Join-Path $StateRoot "previous-default-microphone.txt"
+$MicConsentBackup = Join-Path $StateRoot "microphone-consent-backup.txt"
 $RebootFlag = Join-Path $StateRoot "reboot-required.flag"
 $RunOnceKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce"
 $RunOnceName = "XiaomiRemoteBridgeAudioFinish"
@@ -133,6 +134,40 @@ function Prepare-DriverFiles {
   return $inf
 }
 
+function Backup-MicrophoneConsent {
+  # 仅首次备份：保存用户当前的麦克风隐私授权，Restore 模式据此原样还原。
+  # <missing> 表示原本不存在该注册表值，还原时应删除而不是写入。
+  if (Test-Path -LiteralPath $MicConsentBackup) { return }
+  $root = "HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+  $rootVal = (Get-ItemProperty -LiteralPath $root -Name Value -ErrorAction SilentlyContinue).Value
+  $npVal = (Get-ItemProperty -LiteralPath (Join-Path $root "NonPackaged") -Name Value -ErrorAction SilentlyContinue).Value
+  $lines = @(
+    "root=" + $(if ($null -ne $rootVal) { $rootVal } else { "<missing>" }),
+    "nonpackaged=" + $(if ($null -ne $npVal) { $npVal } else { "<missing>" })
+  )
+  Set-Content -LiteralPath $MicConsentBackup -Value $lines -Encoding UTF8
+}
+
+function Restore-MicrophoneConsent {
+  if (-not (Test-Path -LiteralPath $MicConsentBackup)) { return }
+  $root = "HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+  $desktop = Join-Path $root "NonPackaged"
+  foreach ($line in @(Get-Content -LiteralPath $MicConsentBackup -ErrorAction SilentlyContinue)) {
+    $idx = $line.IndexOf('=')
+    if ($idx -lt 1) { continue }
+    $key = $line.Substring(0, $idx).Trim()
+    $val = $line.Substring($idx + 1)
+    $target = if ($key -eq "root") { $root } elseif ($key -eq "nonpackaged") { $desktop } else { $null }
+    if (-not $target) { continue }
+    if ($val -eq "<missing>") {
+      Remove-ItemProperty -LiteralPath $target -Name Value -ErrorAction SilentlyContinue
+    } elseif ($val) {
+      Set-ItemProperty -LiteralPath $target -Name Value -Value $val -Type String
+    }
+  }
+  Remove-Item -LiteralPath $MicConsentBackup -Force -ErrorAction SilentlyContinue
+}
+
 function Set-DefaultCableMicrophone {
   $capture = Get-VBCableCapture
   if (-not $capture) { throw "CABLE Output is not available" }
@@ -142,6 +177,7 @@ function Set-DefaultCableMicrophone {
     Set-Content -LiteralPath $PreviousMicFile -Value $current -Encoding UTF8
   }
   [XiaomiAudioEndpoint]::SetDefaultCapture($capture.Id)
+  Backup-MicrophoneConsent
   $root = "HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
   $desktop = Join-Path $root "NonPackaged"
   $null = New-Item -ItemType Directory -Force -Path $root, $desktop
@@ -171,6 +207,7 @@ function Wait-VBCable([int] $Seconds) {
   return $false
 }
 
+$script:HadError = $false
 $result = "OK"
 try {
   $null = New-Item -ItemType Directory -Force -Path $StateRoot
@@ -198,6 +235,7 @@ try {
     }
     "Restore" {
       if (Test-Path -LiteralPath $PreviousMicFile) { Initialize-AudioEndpointApi; $id=(Get-Content -LiteralPath $PreviousMicFile -Raw -Encoding UTF8).Trim(); if($id){[XiaomiAudioEndpoint]::SetDefaultCapture($id)}; Remove-Item -LiteralPath $PreviousMicFile -Force }
+      Restore-MicrophoneConsent
       Remove-ItemProperty -Path $RunOnceKey -Name $RunOnceName -Force -ErrorAction SilentlyContinue
       $result = "Previous microphone restored; VB-CABLE retained"
     }
@@ -205,6 +243,7 @@ try {
   }
 } catch {
   $result = "WARNING: $($_.Exception.Message)"
+  $script:HadError = $true
 }
 
 # Emit result lines on stdout for the host app to parse (no desktop file / no MessageBox).
@@ -219,4 +258,6 @@ try {
   "Input method or speech recognition: not included"
 ) | ForEach-Object { Write-Output $_ }
 
-exit 0
+# 真实失败以非零退出码上报：父进程（含 InstallElevated 提权子进程）的
+# 失败分支才能生效；「需要重启」等非异常路径仍为 0。
+exit $(if ($script:HadError) { 1 } else { 0 })

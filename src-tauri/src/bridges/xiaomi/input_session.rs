@@ -71,15 +71,34 @@ pub fn run_input_session(
     atvv_interface_id: String,
     runtime: Arc<XiaomiRuntime>,
     gate: Arc<KeyEmitGate>,
+    session_gen: u64,
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        windows_run_input_session(app, address_u64, atvv_interface_id, runtime, gate)
+        windows_run_input_session(app, address_u64, atvv_interface_id, runtime, gate, session_gen)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (app, address_u64, atvv_interface_id, runtime, gate);
+        let _ = (app, address_u64, atvv_interface_id, runtime, gate, session_gen);
         Err("仅支持 Windows".into())
+    }
+}
+
+/// mark_connecting 之后、会话判定完成之前的任何早退都必须复位 TV gate，
+/// 否则 `connecting` 永远为 true，TV 键被屏蔽到下一次成功连接。
+#[cfg(target_os = "windows")]
+struct TvGateArmed;
+
+#[cfg(target_os = "windows")]
+impl TvGateArmed {
+    /// 会话已进入主循环（早退窗口结束），解除保护
+    fn disarmed(self) {}
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for TvGateArmed {
+    fn drop(&mut self) {
+        crate::bridges::xiaomi::tv_gate::reset();
     }
 }
 
@@ -90,6 +109,7 @@ fn windows_run_input_session(
     atvv_interface_id: String,
     runtime: Arc<XiaomiRuntime>,
     gate: Arc<KeyEmitGate>,
+    session_gen: u64,
 ) -> Result<(), String> {
     use windows::core::GUID;
     use windows::Devices::Bluetooth::GenericAttributeProfile::{
@@ -103,7 +123,12 @@ fn windows_run_input_session(
     use tauri::Manager;
 
     tv_gate::mark_connecting();
+    let tv_gate_guard = TvGateArmed;
     reset_atvv_subscribed();
+
+    // 会话代数：由 start_key_logger 在每次连接时分配并递增，断连回调也会递增。
+    // 本线程在代数变化时退出，保证断线重连后旧线程不会无限存活。
+    let my_gen = session_gen;
 
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(
@@ -143,6 +168,9 @@ fn windows_run_input_session(
                         if status == BluetoothConnectionStatus::Disconnected {
                             log::warn!("Xiaomi remote disconnected (input session)");
                             runtime_conn.running.store(false, Ordering::SeqCst);
+                            // 递增会话代数：本代数的 input-session / vk-poll /
+                            // raw-mapping 线程随即退出并执行清理（含释放粘住的语音快捷键）
+                            runtime_conn.session_gen.fetch_add(1, Ordering::SeqCst);
                         }
                     }
                 }
@@ -389,12 +417,18 @@ fn windows_run_input_session(
     }
 
     crate::bridges::xiaomi::key_mapping::set_input_session_active(true);
+    // 早退窗口结束：此后 tv_gate 由 mark_ready / 正常退出路径管理
+    tv_gate_guard.disarmed();
 
     let mut since_batt = Instant::now();
     let mut since_pcm_warm = Instant::now();
     let mut since_atvv_retry = Instant::now();
-    while !runtime.should_stop() {
+    while !runtime.should_stop() && runtime.session_gen.load(Ordering::SeqCst) == my_gen {
         std::thread::sleep(Duration::from_millis(200));
+        // 语音会话看门狗：遥控器 MIC OFF(0x00) 因 BLE 掉包丢失时，
+        // 组合键会一直卡在按住状态且下次按下被 remote_pressed 去重吞掉。
+        // 按下后 5s 内既无音频也无 ATVV 控制包 → 强制走一次正常释放。
+        check_voice_watchdog(&app, &gate);
         if !atvv_ok && since_atvv_retry.elapsed() >= Duration::from_secs(3) {
             since_atvv_retry = Instant::now();
             if let Some(atvv) = atvv_service.as_ref() {
@@ -938,11 +972,53 @@ struct AtvvVoiceState {
     pending: Vec<u8>,
     frame_size: usize,
     pending_sync: Option<(i32, i32)>,
-    last_mic_off: Option<Instant>,
     gain_db: f32,
     frames: u64,
     /// 遥控语音键当前是否按下
     remote_pressed: bool,
+    /// 最近一次会话活动时间（按下边沿 / 音频包 / ATVV 控制包），看门狗依据
+    session_activity: Option<Instant>,
+}
+
+/// 当前活跃的语音会话状态（subscribe_atvv_service 每次订阅时更新），
+/// 供主循环里的看门狗跨订阅访问
+#[cfg(target_os = "windows")]
+static ACTIVE_VOICE_STATE: Mutex<Option<Arc<Mutex<AtvvVoiceState>>>> = Mutex::new(None);
+
+/// 语音会话无活动（无音频包、无 ATVV 控制包）超过此时长即强制释放。
+/// 正常说话期间 ATVV 以 ~50 包/秒持续推送；5s 完全静默意味着
+/// MIC OFF(0x00) 已丢失（BLE 掉包/遥控器关机），会话已无法正常结束。
+#[cfg(target_os = "windows")]
+const VOICE_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "windows")]
+fn check_voice_watchdog(app: &AppHandle, gate: &KeyEmitGate) {
+    let Some(state) = ACTIVE_VOICE_STATE
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+    else {
+        return;
+    };
+    let stale = match state.lock() {
+        Ok(st) => {
+            st.remote_pressed
+                && st
+                    .session_activity
+                    .map(|t| t.elapsed() >= VOICE_WATCHDOG_TIMEOUT)
+                    .unwrap_or(false)
+        }
+        Err(_) => return,
+    };
+    if !stale {
+        return;
+    }
+    log::warn!("XIAOMI ATVV watchdog: no MIC OFF within {VOICE_WATCHDOG_TIMEOUT:?}; force release");
+    emit_message(
+        app,
+        "语音会话超时：未收到松开事件，已强制结束（防止快捷键卡住）",
+    );
+    on_voice_remote_release(app, gate, &state);
 }
 
 fn voice_trigger_is_toggle(app: &AppHandle) -> bool {
@@ -1027,7 +1103,6 @@ fn reset_pcm_session(state: &Arc<Mutex<AtvvVoiceState>>, clear_frames: bool) {
         st.pending.clear();
         st.decoder.reset_with(0, 0);
         st.pending_sync = None;
-        st.last_mic_off = None;
         if clear_frames {
             st.frames = 0;
         }
@@ -1047,6 +1122,7 @@ fn on_voice_remote_press(app: &AppHandle, gate: &KeyEmitGate, state: &Arc<Mutex<
             return;
         }
         st.remote_pressed = true;
+        st.session_activity = Some(Instant::now());
     }
 
     reset_pcm_session(state, true);
@@ -1086,7 +1162,6 @@ fn on_voice_remote_release(app: &AppHandle, gate: &KeyEmitGate, state: &Arc<Mute
             return;
         }
         st.remote_pressed = false;
-        st.last_mic_off = Some(Instant::now());
         // 这里先不关闭 streaming、也不清 pending：松开后的尾帧仍需在 drain 窗口内解码并送出。
     }
 
@@ -1097,7 +1172,7 @@ fn on_voice_remote_release(app: &AppHandle, gate: &KeyEmitGate, state: &Arc<Mute
     };
     std::thread::sleep(Duration::from_millis(drain_ms));
 
-    // drain 完成后才真正封口；此后迟到的音频包会由 last_mic_off 窗口丢弃。
+    // drain 完成后真正封口；此后迟到的音频包（未按下状态）会被 handle_atvv_audio 丢弃。
     if let Ok(mut st) = state.lock() {
         st.streaming = false;
         st.pending.clear();
@@ -1210,11 +1285,15 @@ fn subscribe_atvv_service(
         pending: Vec::new(),
         frame_size: 120,
         pending_sync: None,
-        last_mic_off: None,
         gain_db,
         frames: 0,
         remote_pressed: false,
+        session_activity: None,
     }));
+    // 注册到全局槽位：主循环看门狗据此检测 MIC OFF 丢失
+    if let Ok(mut slot) = ACTIVE_VOICE_STATE.lock() {
+        *slot = Some(Arc::clone(&voice_state));
+    }
 
     let app2 = app.clone();
     let gate2 = Arc::clone(gate);
@@ -1328,24 +1407,18 @@ fn handle_atvv_audio(state: &Arc<Mutex<AtvvVoiceState>>, payload: &[u8]) {
     let Ok(mut st) = state.lock() else {
         return;
     };
+    // 任何到达的音频包都视为会话活动（看门狗依据）
+    st.session_activity = Some(Instant::now());
     if !st.streaming {
-        // 按键已按下但 streaming 尚未置位时，音频首帧可直接入流
         if st.remote_pressed {
+            // 按键已按下但 streaming 尚未置位时，音频首帧可直接入流
             st.streaming = true;
             st.pending.clear();
-        } else if let Some(t) = st.last_mic_off {
-            if t.elapsed() < Duration::from_millis(300) {
-                return;
-            }
-            st.streaming = true;
-            st.pending.clear();
-            voice_pcm::clear();
-            log::info!("XIAOMI ATVV MIC ON session=implicit_audio_race");
         } else {
-            st.streaming = true;
-            st.pending.clear();
-            voice_pcm::clear();
-            log::info!("XIAOMI ATVV MIC ON session=implicit_audio_race");
+            // 松开后的零星包 / 噪声包：直接丢弃。
+            // 旧版会在这里隐式重启会话（session=implicit_audio_race），把 streaming
+            // 置回 true 后无人再关闭，音频会持续解码写入 VB-CABLE。
+            return;
         }
     }
     st.pending.extend_from_slice(payload);
@@ -1404,6 +1477,7 @@ fn handle_atvv_control(
             if let Ok(mut st) = state.lock() {
                 st.pending.clear();
                 st.pending_sync = Some((predictor, step_index));
+                st.session_activity = Some(Instant::now());
             }
             log::info!("XIAOMI ATVV AUDIO_SYNC predictor={predictor} step={step_index}");
         }
@@ -1411,8 +1485,9 @@ fn handle_atvv_control(
             let frame_size = u16::from_be_bytes([payload[5], payload[6]]) as usize;
             if let Ok(mut st) = state.lock() {
                 if frame_size > 0 {
-                    st.frame_size = frame_size;
+                    st.frame_size = frame_size.clamp(20, 512);
                 }
+                st.session_activity = Some(Instant::now());
             }
             log::info!("XIAOMI ATVV CAPS received frame_size={frame_size}");
         }

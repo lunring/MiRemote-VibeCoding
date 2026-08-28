@@ -144,6 +144,10 @@ pub fn start_key_logger(
         // 对齐 v1.3.3：先 HID Tap，再 ATVV 输入会话（连接阶段已 FromId 打开 ATVV）
         reset_atvv_subscribed();
 
+        // 会话代数：本次连接的三个监听线程（raw-mapping / gatt-input / vk-poll）
+        // 共享同一代数；断连回调或下一次连接递增后，旧线程全部退出，不再累积。
+        let session_gen = runtime.session_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+
         let mut tap_started = false;
         if tap_enabled {
             let app2 = app.clone();
@@ -165,6 +169,7 @@ pub fn start_key_logger(
             Arc::clone(&runtime),
             Arc::clone(&gate),
             tap_started,
+            session_gen,
         );
 
         {
@@ -175,8 +180,14 @@ pub fn start_key_logger(
             std::thread::Builder::new()
                 .name("xiaomi-gatt-input".into())
                 .spawn(move || {
-                    let result =
-                        run_input_session(app2.clone(), address_u64, iface, runtime2.clone(), gate2);
+                    let result = run_input_session(
+                        app2.clone(),
+                        address_u64,
+                        iface,
+                        runtime2.clone(),
+                        gate2,
+                        session_gen,
+                    );
                     runtime2.running.store(false, std::sync::atomic::Ordering::SeqCst);
                     match result {
                         Ok(()) => {}
@@ -196,7 +207,7 @@ pub fn start_key_logger(
             std::thread::Builder::new()
                 .name("xiaomi-vk-poll".into())
                 .spawn(move || {
-                    windows_vk_poll_logger(app2, runtime2, gate2);
+                    windows_vk_poll_logger(app2, runtime2, gate2, session_gen);
                 })
                 .ok();
         }
@@ -214,7 +225,12 @@ pub fn start_key_logger(
 
 /// VK 轮询：仅作 UI/诊断兜底，不执行映射（避免与系统原生气 + HID 映射双触发）
 #[cfg(target_os = "windows")]
-fn windows_vk_poll_logger(app: AppHandle, runtime: Arc<XiaomiRuntime>, gate: Arc<KeyEmitGate>) {
+fn windows_vk_poll_logger(
+    app: AppHandle,
+    runtime: Arc<XiaomiRuntime>,
+    gate: Arc<KeyEmitGate>,
+    session_gen: u64,
+) {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
     let keys: &[(i32, &str)] = &[
@@ -230,7 +246,9 @@ fn windows_vk_poll_logger(app: AppHandle, runtime: Arc<XiaomiRuntime>, gate: Arc
     ];
 
     let mut prev: HashMap<i32, bool> = HashMap::new();
-    while !runtime.should_stop() {
+    while !runtime.should_stop()
+        && runtime.session_gen.load(std::sync::atomic::Ordering::SeqCst) == session_gen
+    {
         for &(vk, id) in keys {
             let down = unsafe { GetAsyncKeyState(vk) as u16 } & 0x8000 != 0;
             let was = prev.get(&vk).copied().unwrap_or(false);

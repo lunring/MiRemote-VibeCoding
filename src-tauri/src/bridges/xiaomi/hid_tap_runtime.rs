@@ -5,6 +5,8 @@ use std::fs::{self, File};
 use std::io::{copy, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const GADGET_VERSION: &str = "17.15.3";
 pub const GADGET_ARCHIVE_NAME: &str = "frida-gadget-17.15.3-windows-x86_64.dll.xz";
@@ -244,6 +246,29 @@ pub fn prepare_secure_runtime() -> Result<PathBuf, String> {
 }
 
 
+/// HostPid 查询被 hub 以 50ms~2s 的节奏轮询；日志仅在 pid 或「是否找到」
+/// 状态变化时记录，否则注册表枚举成功时每秒刷一条相同内容（1.5MB 轮转也扛不住）。
+#[cfg(target_os = "windows")]
+static LAST_LOGGED_HOST_PID: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_os = "windows")]
+fn log_host_found(pid: u32, ty: u32, service: &str, instance: &str) {
+    if LAST_LOGGED_HOST_PID.swap(pid, Ordering::SeqCst) != pid {
+        log::info!(
+            "XIAOMI HID TAP HostPid={pid} type={ty} service={service} instance={instance}"
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn log_host_missing(services_scanned: u32, matched: u32) {
+    if LAST_LOGGED_HOST_PID.swap(0, Ordering::SeqCst) != 0 {
+        log::warn!(
+            "XIAOMI HID TAP HostPid not found services_scanned={services_scanned} rc003_matched={matched}"
+        );
+    }
+}
+
 /// 查找 RC003 HidOverGatt 对应的 WUDFHost PID（对齐 Python：直接返回注册表 HostPid）
 pub fn find_rc003_hidogatt_host_pid() -> Option<u32> {
     #[cfg(target_os = "windows")]
@@ -451,18 +476,14 @@ fn windows_find_host_pid() -> Option<u32> {
                 if pid > 0 {
                     let _ = RegCloseKey(service_key);
                     let _ = RegCloseKey(root);
-                    log::info!(
-                        "XIAOMI HID TAP HostPid={pid} type={ty} service={service_name} instance={instance_name}"
-                    );
+                    log_host_found(pid, ty, &service_name, &instance_name);
                     return Some(pid);
                 }
             }
             let _ = RegCloseKey(service_key);
         }
         let _ = RegCloseKey(root);
-        log::warn!(
-            "XIAOMI HID TAP HostPid not found services_scanned={service_index} rc003_matched={matched_services}"
-        );
+        log_host_missing(service_index, matched_services);
     }
     None
 }

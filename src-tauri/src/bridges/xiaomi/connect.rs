@@ -6,7 +6,7 @@
 //! 3. `BluetoothLEDevice::FromBluetoothAddressAsync` 打开设备并校验 ATVV 服务
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,11 @@ const XIAOMI_2_PRO_NAMES: &[&str] = &["mi rc", "xiaomi bluetooth remote 2 pro"];
 pub struct XiaomiRuntime {
     pub stop: AtomicBool,
     pub running: AtomicBool,
+    /// 会话代数：每次 start_key_logger / 断连回调自增。
+    /// 旧代数的会话线程据此退出，避免断线重连后线程无限累积。
+    pub session_gen: AtomicU64,
+    /// 用户主动点过「断开」：阻止 auto-connect 在启动竞态里把断开拉回连接
+    pub user_stop: AtomicBool,
 }
 
 impl XiaomiRuntime {

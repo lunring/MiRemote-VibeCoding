@@ -362,6 +362,10 @@ fn cancel_repeat(button_id: &str) {
     *gen = gen.wrapping_add(1);
 }
 
+/// 长按重复的绝对上限：release 事件因 BLE 断连/掉包丢失时，
+/// repeat 线程若只依赖 gen 号取消会无限注入。正常长按不会超过 30s。
+const HOLD_REPEAT_MAX_DURATION: Duration = Duration::from_secs(30);
+
 fn start_hold_repeat(app: AppHandle, button_id: String, delay: Duration, interval: Duration) {
     let gen = {
         let mut map = repeats();
@@ -369,6 +373,9 @@ fn start_hold_repeat(app: AppHandle, button_id: String, delay: Duration, interva
         *e = e.wrapping_add(1);
         *e
     };
+    // 会话开始时是否处于连接状态：断连（set_input_session_active(false)）后停止重复
+    let require_session = input_session_active();
+    let deadline = Instant::now() + HOLD_REPEAT_MAX_DURATION;
     std::thread::Builder::new()
         .name(format!("xiaomi-repeat-{button_id}"))
         .spawn(move || {
@@ -379,6 +386,16 @@ fn start_hold_repeat(app: AppHandle, button_id: String, delay: Duration, interva
                     if map.as_ref().and_then(|m| m.get(&button_id)).copied() != Some(gen) {
                         break;
                     }
+                }
+                if require_session && !input_session_active() {
+                    log::info!("XIAOMI MAPPING repeat={button_id} stop: input session ended");
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    log::warn!(
+                        "XIAOMI MAPPING repeat={button_id} stop: held over {HOLD_REPEAT_MAX_DURATION:?} without release"
+                    );
+                    break;
                 }
                 if button_id == "tv" && !tv_gate::is_ready() {
                     break;

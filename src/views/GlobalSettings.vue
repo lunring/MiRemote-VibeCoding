@@ -12,6 +12,7 @@ const settings = ref<GlobalSettings>({
 
 const saved = ref(true);
 const saving = ref(false);
+const saveError = ref("");
 
 const upstreams = [
   {
@@ -63,11 +64,14 @@ onMounted(async () => {
 
 async function saveSettings() {
   saving.value = true;
+  saveError.value = "";
   try {
     await invoke("save_global_settings", { settings: settings.value });
     saved.value = true;
   } catch (e) {
     console.error("Failed to save settings:", e);
+    saved.value = false;
+    saveError.value = e instanceof Error ? e.message : String(e);
   } finally {
     saving.value = false;
   }
@@ -99,6 +103,8 @@ async function openExternal(url: string) {
         {{ saving ? "保存中..." : saved ? "已保存" : "保存设置" }}
       </button>
     </header>
+
+    <p v-if="saveError" class="save-error">保存失败：{{ saveError }}（设置未写入磁盘）</p>
 
     <div class="page-body">
       <section class="card">
@@ -248,6 +254,15 @@ async function openExternal(url: string) {
   margin: 0;
   font-size: 20px;
   font-weight: 600;
+}
+
+.save-error {
+  margin: -8px 0 16px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: rgba(220, 53, 69, 0.12);
+  color: #c0392b;
+  font-size: 13px;
 }
 
 .page-body {

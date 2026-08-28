@@ -147,6 +147,10 @@ pub struct ConfigManager {
     config_dir: PathBuf,
     /// 设备配置内存缓存：按键热路径避免每次读盘+JSON
     device_cache: Mutex<HashMap<String, DeviceConfig>>,
+    /// 落盘写入串行锁：前后端多线程并发 save 时避免 tmp/rename 互相踩踏
+    io_lock: Mutex<()>,
+    /// 唯一临时文件后缀计数器
+    tmp_seq: std::sync::atomic::AtomicU64,
 }
 
 impl ConfigManager {
@@ -158,6 +162,8 @@ impl ConfigManager {
         Ok(Self {
             config_dir,
             device_cache: Mutex::new(HashMap::new()),
+            io_lock: Mutex::new(()),
+            tmp_seq: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -239,6 +245,16 @@ impl ConfigManager {
         config.trigger_mode = TriggerMode::Toggle;
     }
 
+    /// 生成进程内唯一的临时文件路径（固定 tmp 名在并发保存时会互相覆盖）
+    fn unique_tmp_path(&self, target: &PathBuf) -> PathBuf {
+        let n = self.tmp_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        target.with_extension(format!(
+            "json.tmp{}.{}",
+            std::process::id(),
+            n
+        ))
+    }
+
     /// 保存设备配置（写临时文件 → sync → rename；并更新缓存）
     pub fn save_device_config(&self, device: &str, config: &DeviceConfig) -> Result<(), String> {
         let mut config = config.clone();
@@ -247,11 +263,11 @@ impl ConfigManager {
             crate::bridges::xiaomi::key_mapping::sync_voice_from_mic_binding(&mut config);
         }
         let path = self.device_config_path(device);
-        let tmp_path = path.with_extension("json.tmp");
-
         let content = serde_json::to_string_pretty(&config)
             .map_err(|e| format!("序列化配置失败: {}", e))?;
 
+        let _io = self.io_lock.lock();
+        let tmp_path = self.unique_tmp_path(&path);
         {
             let mut file = fs::File::create(&tmp_path)
                 .map_err(|e| format!("写入临时文件失败: {}", e))?;
@@ -261,7 +277,11 @@ impl ConfigManager {
                 .map_err(|e| format!("同步临时文件失败: {}", e))?;
         }
 
-        fs::rename(&tmp_path, &path).map_err(|e| format!("替换配置文件失败: {}", e))?;
+        let rename_result = fs::rename(&tmp_path, &path);
+        if let Err(e) = rename_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("替换配置文件失败: {}", e));
+        }
 
         self.device_cache
             .lock()
@@ -285,16 +305,19 @@ impl ConfigManager {
 
     pub fn save_global_settings(&self, settings: &GlobalSettings) -> Result<(), String> {
         let path = self.settings_path();
-        let tmp_path = path.with_extension("json.tmp");
 
         let content = serde_json::to_string_pretty(settings)
             .map_err(|e| format!("序列化设置失败: {}", e))?;
 
+        let _io = self.io_lock.lock();
+        let tmp_path = self.unique_tmp_path(&path);
         fs::write(&tmp_path, &content)
             .map_err(|e| format!("写入临时文件失败: {}", e))?;
 
-        fs::rename(&tmp_path, &path)
-            .map_err(|e| format!("替换设置文件失败: {}", e))?;
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("替换设置文件失败: {}", e));
+        }
 
         Ok(())
     }

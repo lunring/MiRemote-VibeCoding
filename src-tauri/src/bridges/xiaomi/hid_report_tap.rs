@@ -212,6 +212,7 @@ fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<At
     let port = hid_tap_port();
     let active = Arc::new(Mutex::new(HashSet::<u16>::new()));
     let mut injection_attempted_pid: Option<u32> = None;
+    let mut injection_fail_count: u32 = 0;
     let mut last_wait_log = Instant::now() - Duration::from_secs(60);
     let mut last_bind_fail_log = Instant::now() - Duration::from_secs(60);
     let retry = Duration::from_secs(2);
@@ -273,11 +274,14 @@ fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<At
             }
         };
 
-        // 对齐 Python：每个存活 HostPid 只请求一次 UAC 注入；accept 超时不重置
+        // 每个 HostPid 只请求一次 UAC 注入；UAC 被拒或连续失败后不再重试，
+        // 避免每 2s 重弹一次系统授权窗口。重试入口：HostPid 变化（遥控器重连）
+        // 或重启应用/桥接（hub 线程重建）。
         if injection_attempted_pid.is_none() {
             match launch_elevated_injector(pid) {
                 Ok(true) => {
                     injection_attempted_pid = Some(pid);
+                    injection_fail_count = 0;
                     emit_message(
                         &app,
                         &format!("已请求注入 WUDFHost pid={pid}（若弹出 UAC 请允许）"),
@@ -285,15 +289,33 @@ fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<At
                     tap_log(&format!("XIAOMI HID TAP injection requested pid={pid}"));
                 }
                 Ok(false) => {
-                    emit_message(&app, "UAC 注入被拒绝，返回/音量键将无效；Windows 原生音量仍可用");
-                    tap_log("XIAOMI HID TAP UAC declined");
+                    injection_attempted_pid = Some(pid);
+                    emit_message(
+                        &app,
+                        "UAC 注入被拒绝，返回/音量键将无效；Windows 原生音量仍可用。重连遥控器或重启本软件后可再次授权",
+                    );
+                    tap_log("XIAOMI HID TAP UAC declined; skip until host pid changes");
                     drop(listener);
                     sleep_interruptible(&stop, retry);
                     continue;
                 }
                 Err(e) => {
-                    emit_message(&app, &format!("HID Tap 注入失败: {e}"));
-                    tap_log(&format!("XIAOMI HID TAP injection error: {e}"));
+                    injection_fail_count += 1;
+                    tap_log(&format!(
+                        "XIAOMI HID TAP injection error (attempt {injection_fail_count}): {e}"
+                    ));
+                    if injection_fail_count >= 3 {
+                        injection_attempted_pid = Some(pid);
+                        injection_fail_count = 0;
+                        emit_message(
+                            &app,
+                            &format!(
+                                "HID Tap 注入连续失败，已暂停重试：{e}。重连遥控器或重启本软件后可重试"
+                            ),
+                        );
+                    } else {
+                        emit_message(&app, &format!("HID Tap 注入失败({injection_fail_count}): {e}"));
+                    }
                     drop(listener);
                     sleep_interruptible(&stop, retry);
                     continue;
@@ -407,6 +429,19 @@ fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<At
                                             &app,
                                             &format!("HID Tap 钩子错误: {}", msg.message),
                                         );
+                                    }
+                                    "erase_error" => {
+                                        // 擦除失败 = 该报告的原生 usage 可能漏进 Windows。
+                                        // hub 已在注入时标记过相关窗口（LL hook 会兜住同批
+                                        // 原生事件），这里只需记录，便于观察擦除通道健康度。
+                                        log::warn!(
+                                            "XIAOMI HID TAP erase_error={}",
+                                            msg.message
+                                        );
+                                        tap_log(&format!(
+                                            "XIAOMI HID TAP erase_error={}",
+                                            msg.message
+                                        ));
                                     }
                                     _ => {}
                                 }

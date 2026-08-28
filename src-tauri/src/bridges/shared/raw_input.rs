@@ -16,6 +16,7 @@ mod win32 {
     pub type HWND = *mut c_void;
     pub type HMODULE = *mut c_void;
     pub type HRAWINPUT = *mut c_void;
+    pub type HANDLE = *mut c_void;
     pub type ATOM = u16;
     pub type LRESULT = isize;
     pub type WPARAM = usize;
@@ -35,6 +36,7 @@ mod win32 {
     pub const GWLP_USERDATA: i32 = -21;
     pub const RIDEV_INPUTSINK: DWORD = 0x100;
     pub const RID_INPUT: DWORD = 0x10000003;
+    pub const RIDI_DEVICENAME: DWORD = 0x20000007;
     pub const RIM_TYPEKEYBOARD: DWORD = 1;
     pub const RIM_TYPEMOUSE: DWORD = 0;
     pub const RI_KEY_BREAK: u16 = 1;
@@ -44,6 +46,12 @@ mod win32 {
     pub const RI_MOUSE_RIGHT_BUTTON_UP: u16 = 0x0008;
     pub const RI_MOUSE_MIDDLE_BUTTON_DOWN: u16 = 0x0010;
     pub const RI_MOUSE_MIDDLE_BUTTON_UP: u16 = 0x0020;
+
+    #[repr(C)]
+    pub struct RAWINPUTDEVICELIST {
+        pub hDevice: *mut c_void,
+        pub dwType: DWORD,
+    }
 
     #[repr(C)]
     pub struct RAWINPUTDEVICE {
@@ -148,6 +156,12 @@ mod win32 {
             hRawInput: HRAWINPUT, uiCommand: UINT, pData: LPVOID,
             pcbSize: *mut UINT, cbSizeHeader: UINT,
         ) -> UINT;
+        pub fn GetRawInputDeviceList(
+            pRawInputDeviceList: *mut RAWINPUTDEVICELIST, puiNumDevices: *mut UINT, cbSize: UINT,
+        ) -> UINT;
+        pub fn GetRawInputDeviceInfoW(
+            hDevice: HANDLE, uiCommand: UINT, pData: LPVOID, pcbSize: *mut UINT,
+        ) -> UINT;
         pub fn GetMessageW(
             lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: UINT, wMsgFilterMax: UINT,
         ) -> i32;
@@ -220,6 +234,64 @@ impl RawInputBridge {
     }
 
     pub fn is_running(&self) -> bool { self.running.load(Ordering::SeqCst) }
+}
+
+/// 枚举当前 Raw Input 键盘设备，返回 `(hDevice, 设备接口名)` 列表。
+///
+/// 供按键兜底路径识别遥控器设备：BLE HID 设备的接口名包含
+/// `BTHLEDevice{...}_Dev_VID&xxxx_PID&yyyy` 形式的硬件标识。
+#[cfg(target_os = "windows")]
+pub fn list_keyboard_devices() -> Vec<(u64, String)> {
+    use win32::*;
+    use std::mem;
+    use std::ptr;
+
+    unsafe {
+        let cb = mem::size_of::<RAWINPUTDEVICELIST>() as UINT;
+        let mut count: UINT = 0;
+        let probe = GetRawInputDeviceList(ptr::null_mut(), &mut count, cb);
+        if probe == u32::MAX || count == 0 {
+            return Vec::new();
+        }
+        let mut devices: Vec<RAWINPUTDEVICELIST> = Vec::with_capacity(count as usize);
+        let got = GetRawInputDeviceList(devices.as_mut_ptr() as *mut RAWINPUTDEVICELIST, &mut count, cb);
+        if got == u32::MAX {
+            return Vec::new();
+        }
+        devices.set_len(got as usize);
+
+        let mut out = Vec::new();
+        for dev in devices {
+            if dev.dwType != RIM_TYPEKEYBOARD || dev.hDevice.is_null() {
+                continue;
+            }
+            let mut size: UINT = 0;
+            if GetRawInputDeviceInfoW(dev.hDevice, RIDI_DEVICENAME, ptr::null_mut(), &mut size)
+                == u32::MAX
+                || size == 0
+            {
+                continue;
+            }
+            let mut name_buf: Vec<u16> = vec![0; size as usize];
+            let copied =
+                GetRawInputDeviceInfoW(dev.hDevice, RIDI_DEVICENAME, name_buf.as_mut_ptr() as LPVOID, &mut size);
+            if copied == u32::MAX {
+                continue;
+            }
+            name_buf.truncate((copied as usize).min(name_buf.len()) / 2);
+            let mut name = String::from_utf16_lossy(&name_buf);
+            while name.ends_with('\0') {
+                name.pop();
+            }
+            out.push((dev.hDevice as u64, name));
+        }
+        out
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn list_keyboard_devices() -> Vec<(u64, String)> {
+    Vec::new()
 }
 
 // ============================================================

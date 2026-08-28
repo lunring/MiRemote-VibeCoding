@@ -441,7 +441,7 @@ const gainDb = computed({
     const n = typeof v === "number" ? v : Number(v);
     if (Number.isNaN(n)) return;
     config.value.gain_db = Math.min(GAIN_MAX, Math.max(GAIN_MIN, n));
-    void persistVoiceSettings();
+    schedulePersistVoiceSettings();
   },
 });
 
@@ -457,13 +457,47 @@ function clampGainOnBlur() {
   } else {
     config.value.gain_db = Math.min(GAIN_MAX, Math.max(GAIN_MIN, n));
   }
+  // 失焦即最终值：取消待触发的防抖，立即落盘一次
+  cancelScheduledPersist();
   void persistVoiceSettings();
 }
+
+let persistDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function persistVoiceSettings() {
   if (!config.value) return;
   config.value.trigger_mode = "Toggle";
-  await configStore.saveConfig(type, { ...config.value });
+  const ok = await configStore.saveConfig(type, { ...config.value });
+  if (!ok) {
+    prependLog(
+      `配置保存失败：${configStore.lastSaveError ?? "未知错误"}（修改仅当前页面生效，重启后会丢失）`
+    );
+  }
+}
+
+/** 增益等连续输入每击键触发一次 setter：防抖落盘，避免高频并发写配置文件 */
+function schedulePersistVoiceSettings(delay = 600) {
+  if (persistDebounceTimer) clearTimeout(persistDebounceTimer);
+  persistDebounceTimer = setTimeout(() => {
+    persistDebounceTimer = null;
+    void persistVoiceSettings();
+  }, delay);
+}
+
+function cancelScheduledPersist() {
+  if (persistDebounceTimer) {
+    clearTimeout(persistDebounceTimer);
+    persistDebounceTimer = null;
+  }
+}
+
+async function onMappingSave(cfg: DeviceConfig) {
+  const ok = await configStore.saveConfig(type, cfg);
+  if (!ok) {
+    prependLog(
+      `按键映射保存失败：${configStore.lastSaveError ?? "未知错误"}（重启后将回到上一次保存的映射）`
+    );
+  }
 }
 
 /** 微信输入法「启动语音输入」常用组合：左 Ctrl + 左 Win */
@@ -488,7 +522,18 @@ async function applyWechatVoiceMapping() {
   config.value.voice_hotkey = next.voice_hotkey;
   config.value.voice_shortcut_enabled = true;
   config.value.trigger_mode = "Toggle";
-  await configStore.saveConfig(type, next);
+  cancelScheduledPersist();
+  const ok = await configStore.saveConfig(type, next);
+  if (!ok) {
+    setupApplyHint.value = "应用失败：配置保存出错";
+    prependLog(
+      `配置保存失败：${configStore.lastSaveError ?? "未知错误"}（修改仅当前页面生效，重启后会丢失）`
+    );
+    window.setTimeout(() => {
+      if (setupApplyHint.value.startsWith("应用失败")) setupApplyHint.value = "";
+    }, 4000);
+    return;
+  }
   setupApplyHint.value = "已应用：左 Ctrl + 左 Win，点按开/关";
   prependLog("设置建议：已应用微信“启动语音输入”映射（左 Ctrl + 左 Win，点按开/关）");
   window.setTimeout(() => {
@@ -928,6 +973,7 @@ onUnmounted(() => {
   unlistenMeter?.();
   unlistenAtvvRepair?.();
   unlistenAtvvCancel?.();
+  cancelScheduledPersist();
   if (hostPollTimer) clearInterval(hostPollTimer);
   if (devicePollTimer) clearInterval(devicePollTimer);
   if (voiceTipCloseTimer) clearTimeout(voiceTipCloseTimer);
@@ -1614,7 +1660,7 @@ function toggleConnection() {
         </div>
         <KeyMappingStage
           :config="config"
-          @save="(cfg) => configStore.saveConfig(type, cfg)"
+          @save="onMappingSave"
         />
       </section>
     </div>

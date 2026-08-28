@@ -21,10 +21,12 @@ function asciiBytes(text) {
 
 function hex(pointer, length) {
   if (pointer.isNull() || length <= 0) return "";
-  const bytes = new Uint8Array(pointer.readByteArray(length));
+  const bytes = pointer.readByteArray(length);
+  if (bytes === null) return "";
+  const view = new Uint8Array(bytes);
   let result = "";
-  for (let index = 0; index < bytes.length; index++) {
-    result += bytes[index].toString(16).padStart(2, "0");
+  for (let index = 0; index < view.length; index++) {
+    result += view[index].toString(16).padStart(2, "0");
   }
   return result;
 }
@@ -103,20 +105,37 @@ function installHook() {
           // Mic/F5 必须在进入 Windows 键盘栈前清除，否则微信输入法可能把第一次
           // Ctrl+Win 看成 F5+Ctrl+Win，只在 Mic 松开后的第二次快捷键才响应。
           // onLeave 在返回调用方之前执行，此处修改缓冲有效。
+          //
+          // 抑制契约：应用侧 LL hook 对音量键只按「200ms 内 hub 刚转发过」的相关
+          // 窗口兜底（实体键盘音量键必须保持可用），因此这里的擦除是唯一的设备级
+          // 抑制手段：上方转发与下方擦除必须同生共死。任何 usage 读写失败都要
+          // 逐项 try/catch 清完剩余项，并向 hub 上报 erase_error，避免整段放弃后
+          // 出现「已注入 + 原生漏网」双发。
           if (output !== null) {
+            let eraseError = null;
             for (let offset = 3; offset + 1 < EXPECTED_OUTPUT_LENGTH; offset += 2) {
-              const usage = this.output.add(offset).readU16();
-              if (
-                usage === 0x003e ||
-                usage === 0x007f ||
-                usage === 0x0080 ||
-                usage === 0x0081 ||
-                usage === 0x00e2 ||
-                usage === 0x00e9 ||
-                usage === 0x00ea
-              ) {
-                this.output.add(offset).writeU16(0);
+              try {
+                const usage = this.output.add(offset).readU16();
+                if (
+                  usage === 0x003e ||
+                  usage === 0x007f ||
+                  usage === 0x0080 ||
+                  usage === 0x0081 ||
+                  usage === 0x00e2 ||
+                  usage === 0x00e9 ||
+                  usage === 0x00ea
+                ) {
+                  this.output.add(offset).writeU16(0);
+                  if (this.output.add(offset).readU16() !== 0) {
+                    throw new Error("usage@" + offset.toString(16) + " not zeroed after write");
+                  }
+                }
+              } catch (error) {
+                eraseError = String(error);
               }
+            }
+            if (eraseError !== null) {
+              emit({ kind: "erase_error", message: eraseError });
             }
           }
         }

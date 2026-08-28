@@ -5,8 +5,9 @@ use crate::bridges::xiaomi::connect::XiaomiRuntime;
 use crate::bridges::xiaomi::key_log::{button_label, emit_key_and_map, emit_message, KeyEmitGate};
 use crate::bridges::xiaomi::tv_gate;
 use crate::config::manager::ConfigManager;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager};
 
 /// VK → button_id（与 Python BUTTON_ALIASES / 常见 HID 翻译对应）
@@ -29,12 +30,36 @@ fn vk_to_button(vk: u16) -> Option<&'static str> {
     }
 }
 
+/// 遥控器 Raw Input 句柄集合：按设备接口名中的硬件标识过滤。
+/// 空集合表示尚未识别到遥控器——此时丢弃全部事件，
+/// 避免把实体键盘的 ESC/方向键当成遥控器动作。
+type RemoteHandles = Arc<Mutex<HashSet<u64>>>;
+
+fn refresh_remote_handles(handles: &RemoteHandles, match_tokens: &[String]) -> usize {
+    let found: HashSet<u64> = crate::bridges::shared::raw_input::list_keyboard_devices()
+        .into_iter()
+        .filter(|(_, name)| {
+            let lower = name.to_ascii_lowercase();
+            match_tokens
+                .iter()
+                .any(|t| !t.is_empty() && lower.contains(&t.to_ascii_lowercase()))
+        })
+        .map(|(h, _)| h)
+        .collect();
+    let n = found.len();
+    if let Ok(mut set) = handles.lock() {
+        *set = found;
+    }
+    n
+}
+
 /// Tap 未启动且配置允许时启动
 pub fn maybe_start_raw_mapping(
     app: AppHandle,
     runtime: Arc<XiaomiRuntime>,
     gate: Arc<KeyEmitGate>,
     hid_tap_started: bool,
+    session_gen: u64,
 ) {
     let config = app
         .try_state::<ConfigManager>()
@@ -59,22 +84,39 @@ pub fn maybe_start_raw_mapping(
     std::thread::Builder::new()
         .name("xiaomi-raw-mapping".into())
         .spawn(move || {
-            run_raw_mapping(app, runtime, gate);
+            run_raw_mapping(app, runtime, gate, session_gen);
         })
         .ok();
 }
 
-fn run_raw_mapping(app: AppHandle, runtime: Arc<XiaomiRuntime>, gate: Arc<KeyEmitGate>) {
+fn run_raw_mapping(
+    app: AppHandle,
+    runtime: Arc<XiaomiRuntime>,
+    gate: Arc<KeyEmitGate>,
+    session_gen: u64,
+) {
     let mut bridge = RawInputBridge::new();
     let app2 = app.clone();
     let gate2 = Arc::clone(&gate);
-    // device token：配置中的蓝牙地址去冒号
-    let token = app
+
+    // 设备匹配标识：小米 2 Pro 硬件 token（与 connect.rs 的接口识别一致）
+    // + 配置蓝牙地址（部分接口名会带 MAC，去掉分隔符后比对）
+    let mut match_tokens: Vec<String> = vec![
+        crate::bridges::xiaomi::connect::XIAOMI_2_PRO_HARDWARE_TOKEN.to_string(),
+    ];
+    let address_token = app
         .try_state::<ConfigManager>()
         .and_then(|m| m.get_device_config("xiaomi").ok())
         .and_then(|c| c.bluetooth_address)
-        .map(|a| a.replace(':', "").replace('-', "").to_ascii_lowercase())
+        .map(|a| a.replace([':', '-'], "").to_ascii_lowercase())
         .unwrap_or_default();
+    if !address_token.is_empty() {
+        match_tokens.push(address_token);
+    }
+
+    let remote_handles: RemoteHandles = Arc::new(Mutex::new(HashSet::new()));
+    let handles_for_cb = Arc::clone(&remote_handles);
+    let handles_for_loop = Arc::clone(&remote_handles);
 
     let mut last_down: HashMap<u16, bool> = HashMap::new();
 
@@ -82,8 +124,17 @@ fn run_raw_mapping(app: AppHandle, runtime: Arc<XiaomiRuntime>, gate: Arc<KeyEmi
         if ev.device_type != RawInputDeviceType::Keyboard {
             return;
         }
-        // 无 device_match 时仍允许动作（开发便利）；有 token 时仅作日志提示
-        let _ = &token;
+        // 只认遥控器设备的事件：识别不到遥控器时宁可不动，也不能把
+        // 实体键盘的 ESC/方向键映射成遥控器动作
+        let matched = {
+            let set = handles_for_cb
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            !set.is_empty() && set.contains(&ev.device_handle)
+        };
+        if !matched {
+            return;
+        }
         let Some(id) = vk_to_button(ev.usage_id) else {
             return;
         };
@@ -111,9 +162,29 @@ fn run_raw_mapping(app: AppHandle, runtime: Arc<XiaomiRuntime>, gate: Arc<KeyEmi
         return;
     }
 
-    log::info!("XIAOMI RAW MAPPING READY");
-    while !runtime.should_stop() {
+    let found = refresh_remote_handles(&handles_for_loop, &match_tokens);
+    if found == 0 {
+        log::warn!("XIAOMI RAW MAPPING: 未在 Raw Input 中识别到遥控器设备（硬件 token 不匹配），兜底映射暂不生效");
+        emit_message(&app, "Raw Input 未能识别遥控器设备，按键兜底暂不生效");
+    } else {
+        log::info!("XIAOMI RAW MAPPING READY device_handles={found}");
+    }
+
+    let mut last_refresh = std::time::Instant::now();
+    let mut last_empty_log = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    while !runtime.should_stop()
+        && runtime.session_gen.load(Ordering::SeqCst) == session_gen
+    {
         std::thread::sleep(std::time::Duration::from_millis(200));
+        // 设备重连后 hDevice 会变：周期刷新遥控器句柄集合
+        if last_refresh.elapsed() >= std::time::Duration::from_secs(3) {
+            last_refresh = std::time::Instant::now();
+            let found = refresh_remote_handles(&handles_for_loop, &match_tokens);
+            if found == 0 && last_empty_log.elapsed() >= std::time::Duration::from_secs(30) {
+                last_empty_log = std::time::Instant::now();
+                log::warn!("XIAOMI RAW MAPPING: Remote Input device set empty; fallback mapping inactive");
+            }
+        }
     }
     bridge.stop();
 }
