@@ -243,6 +243,10 @@ fn windows_vk_poll_logger(
         (0x27, "right"),
         (0x0D, "ok"),
         (0x24, "home"),
+        // 语音快捷键成员:GetAsyncKeyState 可见 SendInput 注入的键,
+        // 借此验证每次语音点按是否真实到达系统输入流(排除注入被吞)
+        (0xA2, "lctrl"),
+        (0x5B, "lwin"),
     ];
 
     let mut prev: HashMap<i32, bool> = HashMap::new();

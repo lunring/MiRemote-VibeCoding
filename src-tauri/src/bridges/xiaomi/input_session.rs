@@ -151,12 +151,30 @@ fn windows_run_input_session(
         .get()
         .map_err(|e| format!("input session get: {e}"))?;
 
-    match device.ConnectionStatus() {
-        Ok(status) if status == BluetoothConnectionStatus::Disconnected => {
-            return Err("遥控器已断开连接".into());
+    // 唤醒窗口竞态：长时间闲置的遥控器被按键唤醒后，FromBluetoothAddressAsync
+    // 打开成功但链路仍在建立中，此刻读 ConnectionStatus 会合法地报 Disconnected。
+    // 旧逻辑单次判定即 Err，白白多等一轮重连（用户感知为"第二次按键才生效"）。
+    // 这里等待至多 ~2.6s 让链路就绪；状态读取失败则放行，交由后续服务发现验证。
+    let mut link_ready = false;
+    for attempt in 0..13 {
+        match device.ConnectionStatus() {
+            Ok(BluetoothConnectionStatus::Connected) => {
+                link_ready = true;
+                if attempt > 0 {
+                    log::info!("XIAOMI input session: link became ready after {attempt} polls");
+                }
+                break;
+            }
+            Ok(_) => std::thread::sleep(Duration::from_millis(200)),
+            Err(e) => {
+                log::warn!("XIAOMI input session: read ConnectionStatus failed ({e}); proceed");
+                link_ready = true;
+                break;
+            }
         }
-        Ok(_) => {}
-        Err(e) => return Err(format!("读取连接状态失败: {e}")),
+    }
+    if !link_ready {
+        return Err("遥控器尚未就绪（唤醒等待超时）".into());
     }
 
     let runtime_conn = Arc::clone(&runtime);
@@ -423,8 +441,32 @@ fn windows_run_input_session(
     let mut since_batt = Instant::now();
     let mut since_pcm_warm = Instant::now();
     let mut since_atvv_retry = Instant::now();
+    // 链路状态轮询:断链回调可能在系统睡眠/唤醒期间丢失,轮询兜底。
+    // 仅状态变化时记录,断链时走与回调相同的清理路径。
+    let mut last_link_poll = Instant::now();
+    let mut last_link_connected: Option<bool> = None;
     while !runtime.should_stop() && runtime.session_gen.load(Ordering::SeqCst) == my_gen {
         std::thread::sleep(Duration::from_millis(200));
+        if last_link_poll.elapsed() >= Duration::from_secs(1) {
+            last_link_poll = Instant::now();
+            if let Ok(status) = device.ConnectionStatus() {
+                let connected = status == BluetoothConnectionStatus::Connected;
+                if last_link_connected != Some(connected) {
+                    log::info!(
+                        "XIAOMI input session: BLE link {}",
+                        if connected { "Connected" } else { "Disconnected" }
+                    );
+                    last_link_connected = Some(connected);
+                    if !connected {
+                        log::warn!(
+                            "XIAOMI input session: link lost detected by poll; end session for reconnect"
+                        );
+                        runtime.running.store(false, Ordering::SeqCst);
+                        runtime.session_gen.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
         // 语音会话看门狗：遥控器 MIC OFF(0x00) 因 BLE 掉包丢失时，
         // 组合键会一直卡在按住状态且下次按下被 remote_pressed 去重吞掉。
         // 按下后 5s 内既无音频也无 ATVV 控制包 → 强制走一次正常释放。
@@ -1119,6 +1161,7 @@ fn on_voice_remote_press(app: &AppHandle, gate: &KeyEmitGate, state: &Arc<Mutex<
             return;
         };
         if st.remote_pressed {
+            log::info!("XIAOMI ATVV VOICE_DOWN ignored: session already active (duplicate edge)");
             return;
         }
         st.remote_pressed = true;
@@ -1140,6 +1183,8 @@ fn on_voice_remote_press(app: &AppHandle, gate: &KeyEmitGate, state: &Arc<Mutex<
         );
         // 遥控器固件同时可能把 Mic 暴露为原生 F5。先清一次逻辑键状态，
         // 避免微信把第一次快捷键识别成 F5+Ctrl+Win；HID Tap 会在更底层继续拦截。
+        // 注:曾试过 hid_tap_ready 时跳过,但 17:29-18:20 期间故障频率上升,
+        // 已回退为无条件发送以恢复已验证的报文序列(该前缀对微信不可见,无副作用)。
         key_mapping::neutralize_voice_f5_before_shortcut();
         key_mapping::voice_shortcut_tap(app, VOICE_TOGGLE_TAP_HOLD_MS);
         log::info!("XIAOMI ATVV AUDIO_START toggle-mode → shortcut TAP complete");
@@ -1159,6 +1204,9 @@ fn on_voice_remote_release(app: &AppHandle, gate: &KeyEmitGate, state: &Arc<Mute
             return;
         };
         if !st.remote_pressed {
+            // 孤立松开:对应的按下从未到达(唤醒丢键/链路抖动的典型特征)。
+            // 该日志是"按下丢失"判定链的最后一环——0x04 无入口日志 + 本条 = 固件没发。
+            log::info!("XIAOMI ATVV VOICE_UP ignored: no active session (press edge was never received)");
             return;
         }
         st.remote_pressed = false;
@@ -1464,11 +1512,14 @@ fn handle_atvv_control(
             log::info!("XIAOMI ATVV MIC_OPEN request opcode=0x08");
         }
         0x04 => {
+            // 入口日志放在去重之前：判定"按键是否到达电脑"以此为准
+            log::info!("XIAOMI ATVV VOICE_DOWN opcode=0x04 received");
             key_mapping::mark_direct_signal("voice");
             key_mapping::mark_direct_signal("mic");
             on_voice_remote_press(app, gate, state);
         }
         0x00 => {
+            log::info!("XIAOMI ATVV VOICE_UP opcode=0x00 received");
             on_voice_remote_release(app, gate, state);
         }
         0x0A if payload.len() >= 7 => {

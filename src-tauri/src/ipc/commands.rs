@@ -177,7 +177,15 @@ fn xiaomi_reconnect_loop(
 
         match result {
             Ok(()) => log::info!("Xiaomi monitor ended; reconnecting..."),
-            Err(e) => log::warn!("Xiaomi disconnected: {e}; reconnecting..."),
+            Err(e) => {
+                log::warn!("Xiaomi disconnected: {e}; reconnecting...");
+                // 设置预期:遥控器闲置休眠后,唤醒按键可能不会上链(固件行为),
+                // 首次按键仅用于唤醒,第二次即可正常使用
+                crate::bridges::xiaomi::key_log::emit_message(
+                    &app,
+                    "遥控器已休眠断开;重新拿起后第一次按键可能仅用于唤醒,稍候再按即可",
+                );
+            }
         }
         if let Some(state) = app.try_state::<BridgeState>() {
             state.update_status(

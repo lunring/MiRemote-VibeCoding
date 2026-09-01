@@ -274,10 +274,42 @@ fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<At
             }
         };
 
+        // 先探测已驻留的 Gadget：它住在 WUDFHost（系统进程）里，应用重启后仍在，
+        // 并以 ~1s 周期主动重连 hub。2.5s 内连上即证明无需再注入，跳过 UAC——
+        // 只有 WUDFHost 重启过（如电脑重启）后才真正需要新的 UAC 注入。
+        let mut resident_client: Option<TcpStream> = None;
+        if injection_attempted_pid.is_none() {
+            let probe_deadline = Instant::now() + Duration::from_millis(2500);
+            while !stop.load(Ordering::SeqCst) && Instant::now() < probe_deadline {
+                if find_rc003_hidogatt_host_pid() != Some(pid) {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+                        let _ = stream.set_nonblocking(false);
+                        resident_client = Some(stream);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(e) => {
+                        tap_log(&format!("XIAOMI HID TAP probe accept: {e}"));
+                        break;
+                    }
+                }
+            }
+            if resident_client.is_some() {
+                emit_message(&app, "HID Tap：Gadget 已驻留（WUDFHost 未重启），跳过 UAC 注入");
+                tap_log("XIAOMI HID TAP resident gadget detected; skip UAC injection");
+            }
+        }
+
         // 每个 HostPid 只请求一次 UAC 注入；UAC 被拒或连续失败后不再重试，
         // 避免每 2s 重弹一次系统授权窗口。重试入口：HostPid 变化（遥控器重连）
         // 或重启应用/桥接（hub 线程重建）。
-        if injection_attempted_pid.is_none() {
+        if resident_client.is_none() && injection_attempted_pid.is_none() {
             match launch_elevated_injector(pid) {
                 Ok(true) => {
                     injection_attempted_pid = Some(pid);
@@ -324,9 +356,10 @@ fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<At
         }
 
         // 对齐 Python：1s accept 超时后 continue，保留 injection_attempted_pid
-        let mut client: Option<TcpStream> = None;
+        // （若探测期已连上驻留 Gadget，直接进入附着态，不再等待）
+        let mut client: Option<TcpStream> = resident_client;
         let wait_deadline = Instant::now() + Duration::from_secs(1);
-        while !stop.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+        while client.is_none() && !stop.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
             if find_rc003_hidogatt_host_pid() != Some(pid) {
                 injection_attempted_pid = None;
                 special_keys::set_hid_tap_ready(false);

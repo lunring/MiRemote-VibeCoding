@@ -468,6 +468,33 @@ fn handle_voice(app: &AppHandle, pressed: bool) {
     }
 }
 
+/// 修饰键逻辑状态快照:读 GetAsyncKeyState 的 L/R Ctrl/Win。
+/// 用于定位"组合键成员被粘在按下态"——某键粘住时,后续和弦缺少按下边沿,
+/// 输入法不识别(表现为按下无效、松开才触发)。
+#[cfg(target_os = "windows")]
+fn log_modifier_state(tag: &str) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    let probe: &[(i32, &str)] = &[
+        (0xA2, "LCtrl"),
+        (0xA3, "RCtrl"),
+        (0x5B, "LWin"),
+        (0x5C, "RWin"),
+    ];
+    let mut down = Vec::new();
+    for &(vk, name) in probe {
+        if unsafe { GetAsyncKeyState(vk) as u16 } & 0x8000 != 0 {
+            down.push(name);
+        }
+    }
+    log::info!(
+        "XIAOMI VOICE modifiers {tag}: {}",
+        if down.is_empty() { "all-up".into() } else { down.join("+") }
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+fn log_modifier_state(_tag: &str) {}
+
 /// 点按开/关型输入法：发送一次完整 tap；ATVV 按下和松开边沿各调用一次。
 pub fn voice_shortcut_tap(app: &AppHandle, hold_ms: u64) {
     let Some(config) = load_xiaomi_config(app) else {
@@ -480,14 +507,85 @@ pub fn voice_shortcut_tap(app: &AppHandle, hold_ms: u64) {
     if vks.is_empty() {
         return;
     }
+    // 诊断:记录点按落点的前台进程。若微信未响应点按,据此区分
+    // "被前台窗口吞掉(提权窗口/UIPI)"与"输入法自身冷启动未响应"。
+    log_foreground_target("XIAOMI VOICE TAP target");
+    // 诊断:点按前后的修饰键逻辑状态——若某成员粘在按下态,
+    // 和弦缺少按下边沿,微信不会识别。post 状态暴露丢失的 KEYUP。
+    log_modifier_state("pre-tap");
     // 若异常遗留了按住状态，先按原后端释放再 tap，避免粘键。
     let _ = release_voice_shortcut();
     let hold_ms = hold_ms.clamp(20, 1_000);
     let virtual_hid = tap_vks(&vks, hold_ms);
+    log_modifier_state("post-tap");
     log::info!(
         "XIAOMI VOICE SHORTCUT TAP (click) backend={} vks={vks:?} hold_ms={hold_ms}",
         if virtual_hid { "winuhid" } else { "sendinput" }
     );
+}
+
+/// 记录前台窗口所属进程;进程句柄打不开通常意味着前台是提权窗口,
+/// 此时 SendInput 注入会被 UIPI 静默丢弃——这是"快捷键发了但输入法没反应"的可判定原因。
+#[cfg(target_os = "windows")]
+fn log_foreground_target(label: &str) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            log::info!("{label}: no foreground window");
+            return;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut proc_name = "<unknown>".to_string();
+        let mut elevated_hint = false;
+        if pid != 0 {
+            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                Ok(handle) => {
+                    let mut buf = [0u16; 512];
+                    let mut len = buf.len() as u32;
+                    if windows::Win32::System::Threading::QueryFullProcessImageNameW(
+                        handle,
+                        windows::Win32::System::Threading::PROCESS_NAME_FORMAT(0),
+                        windows::core::PWSTR(buf.as_mut_ptr()),
+                        &mut len,
+                    )
+                    .is_ok()
+                    {
+                        let full = String::from_utf16_lossy(&buf[..len as usize]);
+                        proc_name = full
+                            .rsplit('\\')
+                            .next()
+                            .unwrap_or(&full)
+                            .to_string();
+                    }
+                    let _ = CloseHandle(handle);
+                }
+                Err(_) => {
+                    elevated_hint = true;
+                    proc_name = "<access-denied>".to_string();
+                }
+            }
+        }
+        log::info!(
+            "{label}: pid={pid} proc={proc_name}{}",
+            if elevated_hint {
+                " (前台疑似提权窗口,SendInput 会被 UIPI 丢弃)"
+            } else {
+                ""
+            }
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn log_foreground_target(label: &str) {
+    let _ = label;
 }
 
 /// 点按模式第一次快捷键前，清除遥控器 Mic 固件可能遗留的原生 F5 按下状态。
