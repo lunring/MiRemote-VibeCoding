@@ -256,9 +256,16 @@ fn windows_vk_poll_logger(
         for &(vk, id) in keys {
             let down = unsafe { GetAsyncKeyState(vk) as u16 } & 0x8000 != 0;
             let was = prev.get(&vk).copied().unwrap_or(false);
-            if down && !was && gate.try_emit(id) {
-                emit_key(&app, id, button_label(id));
-                log::info!("XIAOMI VK observe key={id} vk=0x{vk:02X} (no map)");
+            if down && !was {
+                // lctrl/lwin 是注入交付验证探针(键盘修饰键,非遥控按键):
+                // 只记日志,不发 UI 按键事件——否则会以「未知:未绑定」
+                // 覆盖同一瞬间真实的语音键 UI 提示
+                if matches!(id, "lctrl" | "lwin") {
+                    log::info!("XIAOMI VK observe key={id} vk=0x{vk:02X} (probe, no map)");
+                } else if gate.try_emit(id) {
+                    emit_key(&app, id, button_label(id));
+                    log::info!("XIAOMI VK observe key={id} vk=0x{vk:02X} (no map)");
+                }
             }
             prev.insert(vk, down);
         }
