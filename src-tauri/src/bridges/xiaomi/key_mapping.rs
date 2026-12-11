@@ -15,6 +15,11 @@ use tauri::{AppHandle, Manager};
 /// 与 Python `EXTRA_INFO = 0x584D4952` ('XMIR') 一致，供 LL hook 放行虚拟键
 pub const EXTRA_INFO: usize = 0x584D_4952;
 
+/// 遥控器 Mic 固件同时暴露的原生键；记事本 F5=插入日期
+const VK_F5: u16 = 0x74;
+/// 微信输入法在钩子层认出语音快捷键后回注的唤醒键
+const VK_NONAME: u32 = 0xFC;
+
 static DIRECT_MARKS: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
 static REPEAT_GEN: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 static ACTION_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -47,8 +52,51 @@ static VOICE_HELD: Mutex<Option<VoiceHeldState>> = Mutex::new(None);
 /// 短窗 `direct_signal_recent` 盖不住 typematic，故额外 sticky 抑制直到 F5 抬起或截止。
 static VOICE_NATIVE_SUPPRESS: AtomicBool = AtomicBool::new(false);
 static VOICE_NATIVE_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
-/// 对齐 Python `voice_f5_down_suppressed`：一次语音按压周期内吞掉 F5 连发/typematic
-static VOICE_F5_DOWN_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+/// 语音键原生 F5 一个按压周期的处置。按下怎么处理，之后的连发和抬起就怎么处理：
+/// 按下已放行却把抬起吞掉，系统键态会卡在 F5 按下（对齐 Python `voice_f5_down_suppressed`）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum VoiceF5Cycle {
+    #[default]
+    Idle,
+    /// 本轮按下已放行（实体键盘，或关联不上语音键的 F5）
+    Passed,
+    /// 本轮按下已吞掉
+    Suppressed,
+}
+
+impl VoiceF5Cycle {
+    /// 处置一次 F5 按下（含系统连发）。`correlated` 只在周期开始时求值。
+    fn on_down(self, correlated: impl FnOnce() -> bool) -> (Self, bool) {
+        match self {
+            Self::Idle => {
+                if correlated() {
+                    (Self::Suppressed, true)
+                } else {
+                    (Self::Passed, false)
+                }
+            }
+            Self::Passed => (Self::Passed, false),
+            Self::Suppressed => (Self::Suppressed, true),
+        }
+    }
+
+    /// 处置一次 F5 抬起并结束周期，返回是否吞掉。
+    fn on_up(self) -> bool {
+        self == Self::Suppressed
+    }
+}
+
+/// 系统连发约 30Hz；两次 F5 事件间隔超过它即视为新的一轮按压，
+/// 抬起丢失时据此复位，避免把用户之后按的 F5 当成连发吞掉。
+const VOICE_F5_CYCLE_GAP: Duration = Duration::from_millis(250);
+
+static VOICE_F5_STATE: Mutex<(VoiceF5Cycle, Option<Instant>)> =
+    Mutex::new((VoiceF5Cycle::Idle, None));
+
+/// 输入法在低级钩子里认出语音快捷键后回注的唤醒键（微信输入法为 VK_NONAME）的到达时间。
+/// 仅作诊断：点按后有没有出现，用来区分「输入法没认出组合键」与「认出了但会话没起来」。
+static IME_WAKEUP_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
 static INPUT_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FIRMWARE_VOICE_HELD: AtomicBool = AtomicBool::new(false);
 static VOICE_HOOK_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
@@ -195,34 +243,81 @@ fn wait_for_direct_signal(name: &str, timeout: Duration) -> bool {
     direct_signal_recent(name, Duration::from_millis(400))
 }
 
-/// 对齐 Python `_should_suppress_voice_f5`：关联固件 F5 与语音键，避免记事本刷日期时间
+/// 对齐 Python `_should_suppress_voice_f5`：关联固件 F5 与语音键，避免记事本刷日期时间。
+/// 只在一个按压周期的首次按下时做关联判定；连发与抬起沿用该结论。
 pub fn should_suppress_voice_f5(down: bool, up: bool) -> bool {
     if !down && !up {
         return false;
     }
+    let mut state = VOICE_F5_STATE.lock();
+    // 抬起一律按本周期结论处理；只有新的按下才可能在间隔过大时开启新周期
+    if down && state.1.map(|t| t.elapsed() > VOICE_F5_CYCLE_GAP).unwrap_or(false) {
+        state.0 = VoiceF5Cycle::Idle;
+    }
+    state.1 = Some(Instant::now());
     if up {
-        return VOICE_F5_DOWN_SUPPRESSED.swap(false, Ordering::AcqRel);
+        let suppress = state.0.on_up();
+        state.0 = VoiceF5Cycle::Idle;
+        return suppress;
     }
-    if VOICE_F5_DOWN_SUPPRESSED.load(Ordering::Acquire) {
-        return true;
+    let (cycle, suppress) = state.0.on_down(|| {
+        if !input_session_active() {
+            return false;
+        }
+        if voice_native_suppress_active()
+            || direct_signal_recent("voice", Duration::from_millis(300))
+            || direct_signal_recent("mic", Duration::from_millis(300))
+        {
+            return true;
+        }
+        if wait_for_direct_signal("mic", Duration::from_millis(80)) {
+            arm_voice_native_suppress();
+            return true;
+        }
+        // Policy B：关联不上则放行（键盘 F5 可用）。ATVV 挂掉时由 toast 提示，不再会话级全吞。
+        false
+    });
+    state.0 = cycle;
+    suppress
+}
+
+/// 本轮 F5 按压周期是否已在进行中（之后的按下均为系统连发）
+pub fn voice_f5_cycle_active() -> bool {
+    VOICE_F5_STATE.lock().0 != VoiceF5Cycle::Idle
+}
+
+/// 吞掉原生 F5 按下后立即补一个 F5 抬起。
+/// 比本进程钩子更晚安装的钩子（如输入法）已经先看到了那次按下，不补抬起的话
+/// 它们会把 F5 记成一直按着，直到遥控器松开。
+pub fn release_f5_for_downstream_hooks() {
+    key_chord(&[VK_F5], true);
+}
+
+/// 由特殊键钩子上报：观察到非本进程注入的按键
+pub fn note_foreign_injected_key(vk: u32) {
+    if vk == VK_NONAME as u32 {
+        *IME_WAKEUP_AT.lock() = Some(Instant::now());
     }
-    if !input_session_active() {
-        return false;
+}
+
+/// 点按前清空唤醒键记录
+fn begin_ime_wakeup_watch() {
+    *IME_WAKEUP_AT.lock() = None;
+}
+
+/// `since` 之后是否观察到输入法回注的唤醒键。`hook_running=false` 表示无从观察。
+fn ime_wakeup_key_seen(since: Instant, hook_running: bool) -> &'static str {
+    if !hook_running {
+        return "unobserved";
     }
-    if voice_native_suppress_active()
-        || direct_signal_recent("voice", Duration::from_millis(300))
-        || direct_signal_recent("mic", Duration::from_millis(300))
+    if IME_WAKEUP_AT
+        .lock()
+        .is_some_and(|t| t >= since)
     {
-        VOICE_F5_DOWN_SUPPRESSED.store(true, Ordering::Release);
-        return true;
+        "seen"
+    } else {
+        "none"
     }
-    if wait_for_direct_signal("mic", Duration::from_millis(80)) {
-        VOICE_F5_DOWN_SUPPRESSED.store(true, Ordering::Release);
-        arm_voice_native_suppress();
-        return true;
-    }
-    // Policy B：关联不上则放行（键盘 F5 可用）。ATVV 挂掉时由 toast 提示，不再会话级全吞。
-    false
 }
 
 static ATVV_F5_TOAST_LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -468,9 +563,9 @@ fn handle_voice(app: &AppHandle, pressed: bool) {
     }
 }
 
-/// 修饰键逻辑状态快照:读 GetAsyncKeyState 的 L/R Ctrl/Win。
+/// 修饰键与 F5 逻辑状态快照:读 GetAsyncKeyState 的 L/R Ctrl/Win 和 F5。
 /// 用于定位"组合键成员被粘在按下态"——某键粘住时,后续和弦缺少按下边沿,
-/// 输入法不识别(表现为按下无效、松开才触发)。
+/// 输入法不识别(表现为按下无效、松开才触发)。F5 粘住同理(遥控 Mic 原生键漏入)。
 #[cfg(target_os = "windows")]
 fn log_modifier_state(tag: &str) {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -479,6 +574,7 @@ fn log_modifier_state(tag: &str) {
         (0xA3, "RCtrl"),
         (0x5B, "LWin"),
         (0x5C, "RWin"),
+        (VK_F5 as i32, "F5"),
     ];
     let mut down = Vec::new();
     for &(vk, name) in probe {
@@ -515,13 +611,50 @@ pub fn voice_shortcut_tap(app: &AppHandle, hold_ms: u64) {
     log_modifier_state("pre-tap");
     // 若异常遗留了按住状态，先按原后端释放再 tap，避免粘键。
     let _ = release_voice_shortcut();
-    let hold_ms = hold_ms.clamp(20, 1_000);
-    let virtual_hid = tap_vks(&vks, hold_ms);
+    begin_ime_wakeup_watch();
+    let tap_at = Instant::now();
+    let virtual_hid = voice_tap_inject(&vks, hold_ms);
     log_modifier_state("post-tap");
-    log::info!(
-        "XIAOMI VOICE SHORTCUT TAP (click) backend={} vks={vks:?} hold_ms={hold_ms}",
-        if virtual_hid { "winuhid" } else { "sendinput" }
+    // 诊断:输入法是否认出了这次组合键——认出后它会回注唤醒键。
+    // `none` = 没认出(多半被同时按着的其它键污染)，`seen` 却没唤出则是会话侧的问题。
+    let wakeup = ime_wakeup_key_seen(
+        tap_at,
+        crate::bridges::xiaomi::special_keys::is_hook_armed(),
     );
+    log::info!(
+        "XIAOMI VOICE SHORTCUT TAP (click) backend={} vks={vks:?} hold_ms={} ime_wakeup_key={wakeup}",
+        if virtual_hid { "winuhid" } else { "sendinput" },
+        hold_ms.clamp(20, 1_000)
+    );
+}
+
+/// 注入一次语音快捷键点按（不含配置读取）。返回 true 表示走了虚拟 HID。
+///
+/// 按下批次固定带一个前置 F5 抬起。遥控器 Mic 固件会同时发原生 F5，而微信输入法
+/// 只要认为 F5 还按着就不把 Ctrl+Win 当语音快捷键（按下沿不唤出、松开才唤出）。
+/// SendInput 路径把 F5 抬起与组合键按下放进同一批：同一批事件在系统输入队列里
+/// 连续，漏入的原生 F5（含系统连发）插不进两者之间。单独的 F5 抬起不触发任何动作。
+pub fn voice_tap_inject(vks: &[u16], hold_ms: u64) -> bool {
+    let hold_ms = hold_ms.clamp(20, 1_000);
+    // 虚拟 HID 是独立设备，无法与 SendInput 同批：抬起紧挨在提交报告之前
+    if crate::bridges::xiaomi::hid_injector::tap_vks_with(vks, hold_ms, || {
+        key_chord(&[VK_F5], true)
+    }) {
+        let _ = ACTION_SEQ.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    if has_alt_modifier(vks) {
+        key_chord(&[VK_F5], true);
+        inject_alt_chord_via_message(vks, hold_ms);
+        let _ = ACTION_SEQ.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    key_chord_after_release(&[VK_F5], vks);
+    std::thread::sleep(Duration::from_millis(hold_ms.max(1)));
+    key_chord(vks, true);
+    let _ = ACTION_SEQ.fetch_add(1, Ordering::Relaxed);
+    log::debug!("XIAOMI MAPPING inject voice SendInput vks={vks:?} hold_ms={hold_ms}");
+    false
 }
 
 /// 记录前台窗口所属进程;进程句柄打不开通常意味着前台是提权窗口,
@@ -588,29 +721,23 @@ fn log_foreground_target(label: &str) {
     let _ = label;
 }
 
-/// 点按模式第一次快捷键前，清除遥控器 Mic 固件可能遗留的原生 F5 按下状态。
-/// 单独的 KEYUP 不会触发 F5 动作；短间隔后再发送 Ctrl+Win。
-pub fn neutralize_voice_f5_before_shortcut() {
-    const VK_F5: u16 = 0x74;
-    key_chord(&[VK_F5], true);
-    std::thread::sleep(Duration::from_millis(24));
-    log::info!("XIAOMI VOICE native F5 neutralized before toggle start");
-}
-
 /// 按住型快捷键按下：优先用虚拟 HID，让只接受物理键盘状态的输入法也能识别。
 /// 返回实际使用的后端；已有按住会话时返回 None。
+/// 两条路径都先补发 F5 抬起，原因见 `voice_tap_inject`。
 fn press_voice_shortcut(vks: &[u16]) -> Option<VoiceInjectBackend> {
     let mut held = VOICE_HELD.lock();
     if held.is_some() {
         return None;
     }
 
-    let backend = match crate::bridges::xiaomi::hid_injector::press(vks) {
+    let backend = match crate::bridges::xiaomi::hid_injector::press_with(vks, || {
+        key_chord(&[VK_F5], true)
+    }) {
         Ok(()) => VoiceInjectBackend::VirtualHid,
         Err(e) => {
             log::debug!("XIAOMI VOICE WinUHid hold unavailable; SendInput fallback: {e}");
             // 整组组合键在同一批 SendInput 中按下，与已验证可唤起微信的普通映射路径一致。
-            key_chord(vks, false);
+            key_chord_after_release(&[VK_F5], vks);
             VoiceInjectBackend::SendInput
         }
     };
@@ -960,43 +1087,77 @@ fn tap_unicode_text(text: &str) {
 }
 
 fn key_chord(vks: &[u16], key_up: bool) {
+    send_chord(&[], vks, key_up);
+}
+
+/// `leading_release` 全部抬起，紧接着 `vks` 按下——放进同一次 SendInput。
+/// 同一批事件在系统输入队列里连续，任何别的按键事件都插不进两者之间。
+fn key_chord_after_release(leading_release: &[u16], vks: &[u16]) {
+    send_chord(leading_release, vks, false);
+}
+
+#[cfg(target_os = "windows")]
+use windows::Win32::UI::Input::KeyboardAndMouse;
+
+#[cfg(target_os = "windows")]
+fn key_input(vk: u16, key_up: bool) -> KeyboardAndMouse::INPUT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MapVirtualKeyW, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
+    };
+
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+    let mut flags = if is_extended(vk) {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        Default::default()
+    };
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    KeyboardAndMouse::INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: EXTRA_INFO,
+            },
+        },
+    }
+}
+
+/// 一批键盘事件：`leading_release` 抬起在前，`vks` 随后按下（抬起时逆序）
+#[cfg(target_os = "windows")]
+fn build_chord_inputs(
+    leading_release: &[u16],
+    vks: &[u16],
+    key_up: bool,
+) -> Vec<KeyboardAndMouse::INPUT> {
+    let mut inputs: Vec<KeyboardAndMouse::INPUT> =
+        Vec::with_capacity(leading_release.len() + vks.len());
+    for &vk in leading_release {
+        inputs.push(key_input(vk, true));
+    }
+    let iter: Box<dyn Iterator<Item = &u16>> = if key_up {
+        Box::new(vks.iter().rev())
+    } else {
+        Box::new(vks.iter())
+    };
+    for &vk in iter {
+        inputs.push(key_input(vk, key_up));
+    }
+    inputs
+}
+
+fn send_chord(leading_release: &[u16], vks: &[u16], key_up: bool) {
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-            KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
-        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
 
-        let iter: Box<dyn Iterator<Item = &u16>> = if key_up {
-            Box::new(vks.iter().rev())
-        } else {
-            Box::new(vks.iter())
-        };
-
-        let mut inputs: Vec<INPUT> = Vec::with_capacity(vks.len());
-        for &vk in iter {
-            let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
-            let mut flags = if is_extended(vk) {
-                KEYEVENTF_EXTENDEDKEY
-            } else {
-                Default::default()
-            };
-            if key_up {
-                flags |= KEYEVENTF_KEYUP;
-            }
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(vk),
-                        wScan: scan,
-                        dwFlags: flags,
-                        time: 0,
-                        dwExtraInfo: EXTRA_INFO,
-                    },
-                },
-            });
-        }
+        let inputs = build_chord_inputs(leading_release, vks, key_up);
         if !inputs.is_empty() {
             unsafe {
                 let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
@@ -1019,6 +1180,133 @@ fn key_chord(vks: &[u16], key_up: bool) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (vks, key_up);
+        let _ = (leading_release, vks, key_up);
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::{build_chord_inputs, VoiceF5Cycle, EXTRA_INFO, VK_F5};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    };
+
+    fn parts(input: &INPUT) -> (u16, KEYBD_EVENT_FLAGS, usize) {
+        // INPUT_0 是 union，读取成员需要 unsafe
+        unsafe {
+            let ki = input.Anonymous.ki;
+            (ki.wVk.0 as u16, ki.dwFlags, ki.dwExtraInfo)
+        }
+    }
+
+    fn vks(inputs: &[INPUT]) -> Vec<u16> {
+        inputs.iter().map(|i| parts(i).0).collect()
+    }
+
+    #[test]
+    fn voice_chord_batch_releases_f5_right_before_keys_down() {
+        // 语音点按的按下批次：F5 抬起排在最前、与组合键同批提交（一次 SendInput），
+        // 遥控器漏入的原生 F5 连发才插不进两者之间
+        let built = build_chord_inputs(&[VK_F5], &[0xA2, 0x5B], false);
+        assert_eq!(vks(&built), vec![0x74, 0xA2, 0x5B]);
+        assert_eq!(parts(&built[0]).1, KEYEVENTF_KEYUP, "F5 must be a bare release");
+        for input in &built[1..] {
+            assert!(!parts(input).1.contains(KEYEVENTF_KEYUP), "chord must be pressed");
+        }
+        assert!(
+            parts(&built[2]).1.contains(KEYEVENTF_EXTENDEDKEY),
+            "LWin is an extended key"
+        );
+    }
+
+    #[test]
+    fn plain_chord_keeps_original_order() {
+        // 普通映射路径（无前置抬起）行为不变：按下正序、抬起逆序
+        let down = build_chord_inputs(&[], &[0xA2, 0x5B], false);
+        let up = build_chord_inputs(&[], &[0xA2, 0x5B], true);
+        assert_eq!(vks(&down), vec![0xA2, 0x5B]);
+        assert!(
+            down
+                .iter()
+                .all(|i| !parts(i).1.contains(KEYEVENTF_KEYUP))
+        );
+        assert_eq!(vks(&up), vec![0x5B, 0xA2]);
+        assert!(up.iter().all(|i| parts(i).1.contains(KEYEVENTF_KEYUP)));
+        assert!(build_chord_inputs(&[], &[], false).is_empty());
+    }
+
+    #[test]
+    fn every_injected_event_carries_extra_info() {
+        let built = build_chord_inputs(&[VK_F5], &[0x5B], false);
+        assert!(built.iter().all(|i| parts(i).2 == EXTRA_INFO));
+    }
+
+    #[test]
+    fn voice_f5_cycle_keeps_down_and_up_decisions_consistent() {
+        // 首次按下关联上 → 吞掉；连发与抬起沿用该结论
+        let (cycle, suppress) = VoiceF5Cycle::Idle.on_down(|| true);
+        assert_eq!((cycle, suppress), (VoiceF5Cycle::Suppressed, true));
+        assert!(cycle.on_up());
+
+        // 首次按下放行（实体键盘 / 关联不上）→ 连发与抬起都必须照样放行，
+        // 否则系统键态会卡在 F5 按下
+        let (cycle, suppress) = VoiceF5Cycle::Idle.on_down(|| false);
+        assert_eq!((cycle, suppress), (VoiceF5Cycle::Passed, false));
+        let (cycle, repeat) = cycle.on_down(|| true);
+        assert_eq!((cycle, repeat), (VoiceF5Cycle::Passed, false));
+        assert!(!cycle.on_up());
+    }
+
+    #[test]
+    fn voice_f5_cycle_correlates_only_at_cycle_start() {
+        // 周期开始后不再求值关联：期间即使出现语音信号，连发仍按首次结论处理
+        let mut asked = 0;
+        let correlated = || {
+            asked += 1;
+            true
+        };
+        let (cycle, _) = VoiceF5Cycle::Idle.on_down(correlated);
+        let _ = cycle.on_down(|| panic!("repeat must not re-correlate"));
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn voice_f5_cycle_ends_on_release() {
+        let (cycle, _) = VoiceF5Cycle::Idle.on_down(|| true);
+        assert!(cycle.on_up());
+        // 抬起之后回到 Idle：孤立的抬起不吞
+        assert!(!VoiceF5Cycle::Idle.on_up());
+    }
+
+    /// 真机 + 微信输入法（启动语音输入快捷键设为 左Ctrl+左Win）下手动运行：
+    /// 会向桌面真实注入两次 Ctrl+Win 点按，把输入法的语音会话开一次再关一次（净状态不变），
+    /// 以输入法回注的唤醒键为判据，确认它认得「F5 抬起与组合键同批」的按下序列。
+    /// 本机实测：停止请求在组合键抬起时生效，距开始 0.5–2.2s 均被接受，这里取 1.5s。
+    ///
+    /// 运行: cargo test --lib voice_tap_is_recognized_by_ime -- --ignored --nocapture
+    #[test]
+    #[ignore = "注入真实按键，需在装有微信输入法的桌面上手动运行"]
+    fn voice_tap_is_recognized_by_ime() {
+        use crate::bridges::xiaomi::special_keys::{
+            is_hook_armed, start_special_key_hook, stop_special_key_hook,
+        };
+        use super::{begin_ime_wakeup_watch, ime_wakeup_key_seen, voice_tap_inject};
+        use std::time::{Duration, Instant};
+
+        start_special_key_hook();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(is_hook_armed(), "需要特殊键钩子在跑才能观察输入法的唤醒键");
+        for _ in 0..2 {
+            begin_ime_wakeup_watch();
+            let tap_at = Instant::now();
+            voice_tap_inject(&[0xA2, 0x5B], 200);
+            assert_eq!(
+                ime_wakeup_key_seen(tap_at, true),
+                "seen",
+                "输入法没有认出带前置 F5 抬起的同批组合键"
+            );
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        stop_special_key_hook();
     }
 }

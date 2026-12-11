@@ -1,4 +1,9 @@
-const READ_CHARACTERISTIC_IOCTL = 0x80018483;
+// WUDFHost 把 I/O 请求缓冲交回内核反射器（WUDFRd.sys）的内部 IOCTL，并非读
+// GATT 特征。输入 8 字节 = {u32 请求标识, u8 方向（1=内核→用户态，2=用户态→
+// 内核），u8 缓冲序号}（据反汇编 WUDFHost.exe / WUDFRd.sys）。遥控器输入报告
+// （9 字节：01 00 00 + usage×3）走「用户态 → 内核」方向：内核在本调用返回前
+// 就把它拷进 HID 读取请求，onLeave 里再改缓冲影响不到 Windows。
+const WUDF_BUFFER_TRANSFER_IOCTL = 0x80018483;
 const EXPECTED_OUTPUT_LENGTH = 9;
 const HEARTBEAT_INTERVAL_MS = 5000;
 const RECONNECT_DELAY_MS = 1000;
@@ -86,7 +91,7 @@ function installHook() {
   }
   Interceptor.attach(target, {
     onEnter(args) {
-      this.capture = args[5].toUInt32() === READ_CHARACTERISTIC_IOCTL;
+      this.capture = args[5].toUInt32() === WUDF_BUFFER_TRANSFER_IOCTL;
       if (this.capture) {
         this.output = args[8];
         this.outputLength = args[9].toUInt32();
@@ -101,16 +106,18 @@ function installHook() {
             raw: hex(this.output, this.outputLength)
           });
           // HID Tap 是旁路抄送：Windows 仍会处理同一份报告。
-          // hub 已连接时清掉原生 F5（遥控器 Mic）和全部音量 usage，改由应用接管。
           // Mic/F5 必须在进入 Windows 键盘栈前清除，否则微信输入法可能把第一次
           // Ctrl+Win 看成 F5+Ctrl+Win，只在 Mic 松开后的第二次快捷键才响应。
-          // onLeave 在返回调用方之前执行，此处修改缓冲有效。
           //
-          // 抑制契约：应用侧 LL hook 对音量键只按「200ms 内 hub 刚转发过」的相关
-          // 窗口兜底（实体键盘音量键必须保持可用），因此这里的擦除是唯一的设备级
-          // 抑制手段：上方转发与下方擦除必须同生共死。任何 usage 读写失败都要
-          // 逐项 try/catch 清完剩余项，并向 hub 上报 erase_error，避免整段放弃后
-          // 出现「已注入 + 原生漏网」双发。
+          // 但下面的擦除拦不住任何键：内核在调用返回前已把缓冲拷走，onLeave 里
+          // 再清 usage 改的只是 WUDFHost 自己用完的副本（实测每次按 Mic，原生 F5
+          // 都照常到达应用键盘钩子）。原生 F5 与音量键实际都会进入 Windows，拦截
+          // 靠应用侧 LL hook：F5 按 ATVV 信号关联后吞掉，音量只按「200ms 内 hub
+          // 刚转发过」的相关窗吞（实体键盘音量键必须保持可用）。
+          // 要做真正的设备级抑制只能在 onEnter 改（仅「用户态 → 内核」方向，
+          // 未实测），且 onLeave 仍须把原始报告转发给 hub——音量/方向键的映射
+          // 依赖它。擦除代码暂时保留，erase_error 只说明写入失败，没有它也不
+          // 代表原生键没漏进 Windows。
           if (output !== null) {
             let eraseError = null;
             for (let offset = 3; offset + 1 < EXPECTED_OUTPUT_LENGTH; offset += 2) {

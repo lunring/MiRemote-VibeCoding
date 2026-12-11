@@ -464,9 +464,10 @@ fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<At
                                         );
                                     }
                                     "erase_error" => {
-                                        // 擦除失败 = 该报告的原生 usage 可能漏进 Windows。
-                                        // hub 已在注入时标记过相关窗口（LL hook 会兜住同批
-                                        // 原生事件），这里只需记录，便于观察擦除通道健康度。
+                                        // Gadget 在 onLeave 里改缓冲本来就拦不住原生键（内核在
+                                        // 调用返回前已拷走报告），这条只说明写入它自己那份
+                                        // 副本失败。没有它原生键同样会漏进 Windows，拦截靠
+                                        // LL hook 的相关窗口；这里仅记录。
                                         log::warn!(
                                             "XIAOMI HID TAP erase_error={}",
                                             msg.message
@@ -526,9 +527,10 @@ fn handle_ioctl(
     };
     let usages = payload_usages(payload);
     if usages.contains(&0x003E) {
-        // JS 会在把报告交回 Windows 前清掉此 usage；这里仅记录，不再映射，
-        // Mic 的真实边沿由 ATVV control 0x04/0x00 唯一驱动。
-        tap_log("XIAOMI HID TAP native voice F5 usage=0x003E blocked_before_windows");
+        // 仅记录，不再映射：Mic 的真实边沿由 ATVV control 0x04/0x00 唯一驱动。
+        // Gadget 的擦除拦不住这个 F5（内核在调用返回前已拷走报告），它会照常
+        // 到达键盘栈，由 special_keys 的 LL hook 关联 ATVV 信号后吞掉。
+        tap_log("XIAOMI HID TAP native voice F5 usage=0x003E not_blocked_at_device_level");
     }
     let forwarded: HashSet<u16> = FORWARDED.iter().copied().collect();
     let next: HashSet<u16> = usages

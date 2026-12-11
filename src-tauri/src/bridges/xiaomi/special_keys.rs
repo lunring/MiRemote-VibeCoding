@@ -3,7 +3,8 @@
 //! 仅在「刚收到同键 HID direct / ATVV 信号」时吞掉 Windows 翻译的原 VK。
 
 use crate::bridges::xiaomi::key_mapping::{
-    direct_signal_recent, on_uncorrelated_f5_down, should_suppress_voice_f5, EXTRA_INFO,
+    direct_signal_recent, on_uncorrelated_f5_down, release_f5_for_downstream_hooks,
+    should_suppress_voice_f5, voice_f5_cycle_active, EXTRA_INFO,
 };
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -156,6 +157,11 @@ fn hook_loop() {
             let vk = info.vkCode;
             let msg = wparam.0 as u32;
             let injected = info.dwExtraInfo == EXTRA_INFO || (flags & 0x10) != 0;
+            // 诊断:输入法认出语音快捷键后会回注唤醒键（非本进程注入）。
+            // 记下到达时间,语音点据此判断输入法到底认没认出这次组合键。
+            if injected && info.dwExtraInfo != EXTRA_INFO {
+                crate::bridges::xiaomi::key_mapping::note_foreign_injected_key(vk);
+            }
 
             // 快捷键录入：最优先吞掉全部物理键（含 WM_SYSKEY* / Alt+Space / Win 热键）
             // 必须在 CallNextHookEx 之前；第二套短生命周期钩子不可靠（易被超时静默卸掉）
@@ -183,10 +189,12 @@ fn hook_loop() {
             let scan = info.scanCode;
             let down = msg == 0x0100 || msg == 0x0104;
             let up = msg == 0x0101 || msg == 0x0105;
-            // 对齐 Python：音量键与其它键一致，只在 recent 信号窗口内抑制
-            // （Gadget 附着时已在 WUDFHost 层抹掉遥控器原生音量 usage，
-            //   到达 Windows 的原生音量只可能来自实体键盘；
-            //   若某报告未被抹掉，200ms 相关窗口足以覆盖双发时序）
+            // 对齐 Python：音量键与其它键一致，只在 recent 信号窗口内抑制。
+            // Gadget 的擦除拦不住遥控器原生音量（内核先拷走了报告），原生音量
+            // 每按都会到达这里，这个相关窗口就是唯一的拦截；窗口外一律透传，
+            // 否则实体键盘的音量键会被吞。原生事件若抢在 hub 标记之前到达，
+            // 会与注入叠成双格（2026-12-09 实测原生 F5 相对 hub 处理同一报告
+            // 为 -1~+6ms，多数情况下窗口能覆盖；音量双格尚未复现）。
             let suppress = match vk {
                 0xAF if should_suppress_volume_native(
                     0xAF,
@@ -241,7 +249,21 @@ fn hook_loop() {
                     Some("power")
                 }
                 0x74 if !injected && (down || up) => {
+                    // 走到这里说明遥控器 Mic 的原生 F5 已越过 HID Tap 到达键盘钩子层。
+                    // 周期内的系统连发不再逐条记录。
+                    let first_down = down && !voice_f5_cycle_active();
                     if should_suppress_voice_f5(down, up) {
+                        if first_down {
+                            log::info!(
+                                "XIAOMI VOICE TRACE native F5 DOWN reached keyboard hook; swallowed"
+                            );
+                        }
+                        // 比本钩子晚安装的钩子（如输入法）已经先看到了这次按下。
+                        // 立即补一个 F5 抬起,避免它把 F5 记成按住——微信输入法只要
+                        // 认为 F5 还按着就不认 Ctrl+Win。
+                        if down {
+                            release_f5_for_downstream_hooks();
+                        }
                         crate::bridges::xiaomi::key_mapping::on_firmware_voice_key(down);
                         Some("voice_f5")
                     } else {
@@ -299,9 +321,9 @@ fn hook_loop() {
 /// 音量键原生事件是否应被吞掉（避免与 SendInput 注入叠成系统双格）。
 ///
 /// 仅当 200ms 相关窗口内遥控器刚按下过该音量键时吞掉。
-/// HID Tap 附着时 Gadget 已在 WUDFHost 层抹掉遥控器报告中的音量 usage，
-/// 到达 Windows 的原生音量事件只可能来自实体键盘——按 `tap_ready` 无条件吞
-/// 会系统级失效用户的物理音量键，因此不再作为抑制条件。
+/// Gadget 在 WUDFHost 层的擦除并不生效（内核先拷走了报告），到达 Windows 的
+/// 原生音量既可能来自遥控器也可能来自实体键盘，只能靠相关窗口区分；按
+/// `tap_ready` 无条件吞会系统级失效用户的物理音量键，因此不作为抑制条件。
 ///
 /// ```
 /// use remote_bridge_hub_lib::bridges::xiaomi::special_keys::should_suppress_volume_native;
@@ -335,8 +357,8 @@ mod tests {
 
     #[test]
     fn volume_passthrough_without_recent_signal() {
-        // 无近期信号必须透传：Tap 就绪时遥控器原生音量已在 WUDFHost 层被抹掉，
-        // 此时到达的原生音量来自实体键盘，吞掉会导致用户音量键失效
+        // 无近期信号必须透传：Gadget 的擦除并不生效，此时到达的原生音量无法
+        // 区分是实体键盘还是时序上漏网的遥控器，吞掉会导致用户音量键失效
         assert!(!should_suppress_volume_native(0xAF, false));
         assert!(!should_suppress_volume_native(0xAE, false));
         assert!(!should_suppress_volume_native(0xAD, false));

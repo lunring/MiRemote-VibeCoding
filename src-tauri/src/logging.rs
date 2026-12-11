@@ -56,8 +56,9 @@ fn format_line(level: log::Level, msg: &str) -> String {
 }
 
 fn chrono_like_now() -> String {
+    // 带毫秒：语音链路要看 ATVV 边沿、注入与输入法反应之间的先后
     chrono::Local::now()
-        .format("%Y-%m-%d %H:%M:%S")
+        .format("%Y-%m-%d %H:%M:%S%.3f")
         .to_string()
 }
 

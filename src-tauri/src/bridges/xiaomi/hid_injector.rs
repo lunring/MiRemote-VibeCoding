@@ -225,10 +225,17 @@ pub fn is_available() -> bool {
 
 /// 对齐 Python `tap`：优先 WinUHid，失败返回 false 由调用方 SendInput
 pub fn tap_vks(vks: &[u16], hold_ms: u64) -> bool {
+    tap_vks_with(vks, hold_ms, || {})
+}
+
+/// 同 `tap_vks`。`before_press` 仅在虚拟设备确实可用时、提交按下报告之前执行
+/// （调用方用来紧贴着补发一个 F5 抬起）。
+pub fn tap_vks_with(vks: &[u16], hold_ms: u64, before_press: impl FnOnce()) -> bool {
     if vks.is_empty() || !ensure_init() {
         return false;
     }
     let hold = hold_ms.clamp(20, 1000);
+    before_press();
     if let Err(e) = press(vks) {
         log::warn!("WinUHid press failed: {e}");
         return false;
@@ -242,11 +249,17 @@ pub fn tap_vks(vks: &[u16], hold_ms: u64) -> bool {
 }
 
 pub fn press(vks: &[u16]) -> Result<(), String> {
+    press_with(vks, || {})
+}
+
+/// 同 `press`；`before_press` 在确认虚拟设备可用之后、提交报告之前执行
+pub fn press_with(vks: &[u16], before_press: impl FnOnce()) -> Result<(), String> {
     ensure_init();
     let guard = DEVICES.lock();
     let Some(dev) = guard.as_ref() else {
         return Err("WinUHid not open".into());
     };
+    before_press();
     if let Some(usage_vk) = vks.iter().copied().find(|vk| consumer_usage(*vk).is_some()) {
         if vks.len() != 1 {
             return Err("Consumer Control keys cannot be combined".into());

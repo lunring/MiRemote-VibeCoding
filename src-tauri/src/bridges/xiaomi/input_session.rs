@@ -1181,11 +1181,10 @@ fn on_voice_remote_press(app: &AppHandle, gate: &KeyEmitGate, state: &Arc<Mutex<
         log::info!(
             "XIAOMI ATVV AUDIO_START toggle-mode → shortcut TAP begin hold_ms={VOICE_TOGGLE_TAP_HOLD_MS}"
         );
-        // 遥控器固件同时可能把 Mic 暴露为原生 F5。先清一次逻辑键状态，
-        // 避免微信把第一次快捷键识别成 F5+Ctrl+Win；HID Tap 会在更底层继续拦截。
-        // 注:曾试过 hid_tap_ready 时跳过,但 17:29-18:20 期间故障频率上升,
-        // 已回退为无条件发送以恢复已验证的报文序列(该前缀对微信不可见,无副作用)。
-        key_mapping::neutralize_voice_f5_before_shortcut();
+        // 遥控器固件在按下 Mic 的同时发原生 F5，微信输入法只要认为 F5 还按着就不认
+        // Ctrl+Win。voice_shortcut_tap 会把 F5 抬起与组合键按下放进同一批 SendInput，
+        // 原生 F5（含系统连发）插不进两者之间。HID Tap 在 WUDFHost 层的擦除并不
+        // 生效，原生 F5 会照常进入键盘栈，靠 special_keys 的 LL hook 关联 ATVV 后吞掉。
         key_mapping::voice_shortcut_tap(app, VOICE_TOGGLE_TAP_HOLD_MS);
         log::info!("XIAOMI ATVV AUDIO_START toggle-mode → shortcut TAP complete");
     } else {
