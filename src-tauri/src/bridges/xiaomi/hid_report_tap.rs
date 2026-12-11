@@ -207,11 +207,105 @@ pub fn is_running() -> bool {
     controller_slot().lock().is_some()
 }
 
+/// 还没确认 Gadget 在不在时，等它敲门的时间。电脑重启后它确实不在，别让 UAC 来得太慢。
+const RESIDENT_PROBE: Duration = Duration::from_millis(2500);
+/// 已确认驻留（或已注入过）后，等它（重新）连上的时间。Gadget 要到心跳写失败（5s）
+/// 再等重连（1s）才发现连接已断，窗口必须盖住这段恢复时间。
+const ATTACH_WAIT: Duration = Duration::from_secs(10);
+
+/// 本进程对当前 HostPid 的附着进度：决定每轮监听前要不要先探测、要不要申请注入。
+///
+/// `resident` 一旦置位就保持到 HostPid 变化：Gadget 自己敲过门，证明它确实还住在
+/// WUDFHost 里，之后无论怎么断线都不必再申请注入。此前探测成功只打一条日志、不记
+/// 状态，首个连接一断（实测每次启动约 100ms 就断）下一轮又只给 2.5s；而 Gadget 最长
+/// 要约 6s 才回来，错过就被当成"不在"，白弹一次 UAC。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AttachState {
+    host_pid: Option<u32>,
+    /// Gadget 自己连上来过
+    resident: bool,
+    /// 本进程已为这个 HostPid 申请过注入（每个 HostPid 只弹一次 UAC）
+    injection_requested: bool,
+}
+
+impl AttachState {
+    /// 对齐 HostPid；变了（WUDFHost 重启，Gadget 随之消失）则全部作废，返回旧 pid。
+    fn sync_host(&mut self, pid: u32) -> Option<u32> {
+        if self.host_pid == Some(pid) {
+            return None;
+        }
+        let old = self.host_pid;
+        *self = Self {
+            host_pid: Some(pid),
+            ..Self::default()
+        };
+        old
+    }
+
+    /// 还没在这个 HostPid 上见到 Gadget、也没为它注入过：值得先探测，探测不到才注入
+    fn is_unconfirmed(&self) -> bool {
+        !self.resident && !self.injection_requested
+    }
+
+    fn on_resident_detected(&mut self) {
+        self.resident = true;
+    }
+
+    fn on_injection_requested(&mut self) {
+        self.injection_requested = true;
+    }
+}
+
+/// 非阻塞 accept：有挂起的连接就设好读超时并返回，没有则返回 None。
+fn accept_pending(listener: &TcpListener) -> std::io::Result<Option<TcpStream>> {
+    match listener.accept() {
+        Ok((stream, _)) => {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+            let _ = stream.set_nonblocking(false);
+            Ok(Some(stream))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// 在 `budget` 内等 Gadget 连上来。等待期间 HostPid 变了则置 `host_changed` 并返回 None。
+fn wait_for_client(
+    listener: &TcpListener,
+    stop: &AtomicBool,
+    host_pid: u32,
+    budget: Duration,
+    host_changed: &mut bool,
+) -> Option<TcpStream> {
+    let deadline = Instant::now() + budget;
+    while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+        if find_rc003_hidogatt_host_pid() != Some(host_pid) {
+            *host_changed = true;
+            return None;
+        }
+        match accept_pending(listener) {
+            Ok(Some(stream)) => return Some(stream),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                tap_log(&format!("XIAOMI HID TAP accept: {e}"));
+                return None;
+            }
+        }
+    }
+    if stop.load(Ordering::SeqCst) {
+        return None;
+    }
+    // 截止后再收一次：连接可能恰好排在截止瞬间。直接丢 listener 会把它重置，而 Gadget
+    // 要到下一次心跳写失败才会发现（最长约 6s），这段空档按键全丢。
+    accept_pending(listener).ok().flatten()
+}
+
 /// 对齐 Python `XiaomiHidReportTap._run`：bind → 注入一次 → accept 超时则续听，不反复清 injection 标记
 fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<AtomicBool>) {
     let port = hid_tap_port();
     let active = Arc::new(Mutex::new(HashSet::<u16>::new()));
-    let mut injection_attempted_pid: Option<u32> = None;
+    let mut attach = AttachState::default();
+    let mut found_announced: Option<u32> = None;
     let mut injection_fail_count: u32 = 0;
     let mut last_wait_log = Instant::now() - Duration::from_secs(60);
     let mut last_bind_fail_log = Instant::now() - Duration::from_secs(60);
@@ -233,19 +327,18 @@ fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<At
             sleep_interruptible(&stop, retry);
             continue;
         };
+        // HostPid 变化 = WUDFHost 重启过：驻留的 Gadget 随之消失，之前的判断全部作废
+        if let Some(old) = attach.sync_host(pid) {
+            tap_log(&format!(
+                "XIAOMI HID TAP host pid changed old={old} new={pid}"
+            ));
+            special_keys::set_hid_tap_ready(false);
+        }
         // 找到 HostPid 后只打一次（避免刷屏）
-        if injection_attempted_pid.is_none() {
+        if found_announced != Some(pid) {
+            found_announced = Some(pid);
             tap_log(&format!("XIAOMI HID TAP found_host pid={pid}"));
             emit_message(&app, &format!("已找到 RC003 WUDFHost pid={pid}，准备注入…"));
-        }
-
-        // 主机 PID 变化时允许重新注入
-        if injection_attempted_pid.is_some() && injection_attempted_pid != Some(pid) {
-            tap_log(&format!(
-                "XIAOMI HID TAP host pid changed old={injection_attempted_pid:?} new={pid}"
-            ));
-            injection_attempted_pid = None;
-            special_keys::set_hid_tap_ready(false);
         }
 
         let listener = match TcpListener::bind(("127.0.0.1", port)) {
@@ -274,45 +367,35 @@ fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<At
             }
         };
 
-        // 先探测已驻留的 Gadget：它住在 WUDFHost（系统进程）里，应用重启后仍在，
-        // 并以 ~1s 周期主动重连 hub。2.5s 内连上即证明无需再注入，跳过 UAC——
+        // 还没确认 Gadget 在不在时，先给它一段时间敲门：它住在 WUDFHost（系统进程）里，
+        // 应用重启后仍在，并以 ~1s 周期主动重连 hub。连上即证明无需再注入，跳过 UAC——
         // 只有 WUDFHost 重启过（如电脑重启）后才真正需要新的 UAC 注入。
-        let mut resident_client: Option<TcpStream> = None;
-        if injection_attempted_pid.is_none() {
-            let probe_deadline = Instant::now() + Duration::from_millis(2500);
-            while !stop.load(Ordering::SeqCst) && Instant::now() < probe_deadline {
-                if find_rc003_hidogatt_host_pid() != Some(pid) {
-                    break;
-                }
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
-                        let _ = stream.set_nonblocking(false);
-                        resident_client = Some(stream);
-                        break;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    Err(e) => {
-                        tap_log(&format!("XIAOMI HID TAP probe accept: {e}"));
-                        break;
-                    }
-                }
-            }
-            if resident_client.is_some() {
+        let mut client: Option<TcpStream> = None;
+        let mut host_changed = false;
+        if attach.is_unconfirmed() {
+            client = wait_for_client(&listener, &stop, pid, RESIDENT_PROBE, &mut host_changed);
+            if client.is_some() {
+                attach.on_resident_detected();
                 emit_message(&app, "HID Tap：Gadget 已驻留（WUDFHost 未重启），跳过 UAC 注入");
                 tap_log("XIAOMI HID TAP resident gadget detected; skip UAC injection");
             }
         }
+        // 等待期间 WUDFHost 换了进程：手里的 pid 已过期，注入/附着都不做，下一轮按新 pid 重来
+        if host_changed {
+            attach = AttachState::default();
+            special_keys::set_hid_tap_ready(false);
+            drop(listener);
+            continue;
+        }
 
         // 每个 HostPid 只请求一次 UAC 注入；UAC 被拒或连续失败后不再重试，
         // 避免每 2s 重弹一次系统授权窗口。重试入口：HostPid 变化（遥控器重连）
-        // 或重启应用/桥接（hub 线程重建）。
-        if resident_client.is_none() && injection_attempted_pid.is_none() {
+        // 或重启应用/桥接（hub 线程重建）。正在退出时也不申请：探测因停止而中断
+        // 不是"没等到"，否则退出途中还会弹一次授权。
+        if client.is_none() && attach.is_unconfirmed() && !stop.load(Ordering::SeqCst) {
             match launch_elevated_injector(pid) {
                 Ok(true) => {
-                    injection_attempted_pid = Some(pid);
+                    attach.on_injection_requested();
                     injection_fail_count = 0;
                     emit_message(
                         &app,
@@ -321,7 +404,7 @@ fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<At
                     tap_log(&format!("XIAOMI HID TAP injection requested pid={pid}"));
                 }
                 Ok(false) => {
-                    injection_attempted_pid = Some(pid);
+                    attach.on_injection_requested();
                     emit_message(
                         &app,
                         "UAC 注入被拒绝，返回/音量键将无效；Windows 原生音量仍可用。重连遥控器或重启本软件后可再次授权",
@@ -337,7 +420,7 @@ fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<At
                         "XIAOMI HID TAP injection error (attempt {injection_fail_count}): {e}"
                     ));
                     if injection_fail_count >= 3 {
-                        injection_attempted_pid = Some(pid);
+                        attach.on_injection_requested();
                         injection_fail_count = 0;
                         emit_message(
                             &app,
@@ -355,47 +438,35 @@ fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<At
             }
         }
 
-        // 对齐 Python：1s accept 超时后 continue，保留 injection_attempted_pid
-        // （若探测期已连上驻留 Gadget，直接进入附着态，不再等待）
-        let mut client: Option<TcpStream> = resident_client;
-        let wait_deadline = Instant::now() + Duration::from_secs(1);
-        while client.is_none() && !stop.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
-            if find_rc003_hidogatt_host_pid() != Some(pid) {
-                injection_attempted_pid = None;
-                special_keys::set_hid_tap_ready(false);
-                break;
-            }
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
-                    let _ = stream.set_nonblocking(false);
-                    client = Some(stream);
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => {
-                    tap_log(&format!("XIAOMI HID TAP accept: {e}"));
-                    break;
-                }
-            }
+        // 对齐 Python：accept 超时则 continue，保留注入/驻留标记
+        // （探测期已连上驻留 Gadget 则直接进入附着态，不再等待）
+        if client.is_none() {
+            client = wait_for_client(&listener, &stop, pid, ATTACH_WAIT, &mut host_changed);
         }
 
         let Some(mut stream) = client else {
-            // 超时：不重置注入标记，下一轮继续 listen（Gadget 可能仍在连）
+            if host_changed {
+                attach = AttachState::default();
+                special_keys::set_hid_tap_ready(false);
+            }
+            // 超时：不重置标记，下一轮继续 listen（Gadget 可能仍在连）
             drop(listener);
             continue;
         };
 
+        let peer = stream
+            .peer_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| "?".to_string());
         emit_message(
             &app,
             &format!("HID Tap 已附着 pid={pid}，请按返回/音量键验证"),
         );
         tap_log(&format!(
-            "XIAOMI HID TAP ATTACHED pid={pid} awaiting_io=true forwarded={}",
+            "XIAOMI HID TAP ATTACHED pid={pid} peer={peer} awaiting_io=true forwarded={}",
             FORWARDED.len()
         ));
+        let attached_at = Instant::now();
         arm_input_grace();
 
         let mut buffer = Vec::new();
@@ -406,14 +477,28 @@ fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<At
         while !stop.load(Ordering::SeqCst) {
             if find_rc003_hidogatt_host_pid() != Some(pid) {
                 tap_log(&format!("XIAOMI HID TAP HOST CHANGED old_pid={pid}"));
-                injection_attempted_pid = None;
+                attach = AttachState::default();
                 special_keys::set_hid_tap_ready(false);
                 break;
             }
 
             match stream.read(&mut tmp) {
                 Ok(0) => {
-                    tap_log("XIAOMI HID TAP client disconnected");
+                    // 诊断：断开时若还有排队的连接，说明 Gadget 一次发了多个 connect。
+                    // 实测每次启动首个连接约 100ms 就断，疑似就是这个原因，记下来取证。
+                    if let Ok(Some(extra)) = accept_pending(&listener) {
+                        let extra_peer = extra
+                            .peer_addr()
+                            .map(|a| a.to_string())
+                            .unwrap_or_default();
+                        tap_log(&format!(
+                            "XIAOMI HID TAP extra queued connection on disconnect peer={extra_peer}"
+                        ));
+                    }
+                    tap_log(&format!(
+                        "XIAOMI HID TAP client disconnected after_ms={}",
+                        attached_at.elapsed().as_millis()
+                    ));
                     break;
                 }
                 Ok(n) => {
@@ -495,7 +580,7 @@ fn run_hub(app: AppHandle, gate_slot: Arc<Mutex<Arc<KeyEmitGate>>>, stop: Arc<At
             if last_heartbeat.elapsed() >= heartbeat_timeout {
                 tap_log(&format!("XIAOMI HID TAP UNHEALTHY pid={pid}"));
                 emit_message(&app, "HID Tap 心跳超时，重新注入");
-                injection_attempted_pid = None;
+                attach = AttachState::default();
                 special_keys::set_hid_tap_ready(false);
                 break;
             }
@@ -613,4 +698,54 @@ fn encode_hex(data: &[u8]) -> String {
         s.push(HEX[(b & 0xf) as usize] as char);
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{accept_pending, AttachState};
+    use std::net::TcpListener;
+
+    #[test]
+    fn resident_gadget_is_never_injected_again() {
+        // 首次见到这个 HostPid：先探测，探测不到才注入
+        let mut state = AttachState::default();
+        assert_eq!(state.sync_host(3408), None);
+        assert!(state.is_unconfirmed());
+        // 探测期 Gadget 敲了门：它确实驻留着
+        state.on_resident_detected();
+        assert!(
+            !state.is_unconfirmed(),
+            "之后断线重连也不能再申请注入"
+        );
+        assert_eq!(state.sync_host(3408), None);
+        assert!(!state.is_unconfirmed());
+    }
+
+    #[test]
+    fn injection_requested_stops_repeated_uac() {
+        // 电脑重启后确实没有 Gadget：注入一次之后不再重复弹窗，只等它连上来
+        let mut state = AttachState::default();
+        assert_eq!(state.sync_host(3408), None);
+        assert!(state.is_unconfirmed());
+        state.on_injection_requested();
+        assert!(!state.is_unconfirmed());
+    }
+
+    #[test]
+    fn host_pid_change_forgets_everything() {
+        // WUDFHost 重启：驻留的 Gadget 随之消失，新进程要重新探测/注入
+        let mut state = AttachState::default();
+        assert_eq!(state.sync_host(3408), None);
+        state.on_resident_detected();
+        assert_eq!(state.sync_host(5000), Some(3408));
+        assert!(state.is_unconfirmed());
+    }
+
+    #[test]
+    fn accept_pending_is_none_without_a_queued_connection() {
+        // 截止后的补收和断开时的诊断都靠它在没有连接时安静返回，不能报错或阻塞
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(accept_pending(&listener), Ok(None)));
+    }
 }

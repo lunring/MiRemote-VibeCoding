@@ -12,6 +12,8 @@ let host = "127.0.0.1";
 let port = 30684;
 let connection = null;
 let output = null;
+// connectToHub 会同时从顶层代码和 rpc.exports.init 进入，只允许一个连接在途
+let connecting = false;
 let writeChain = Promise.resolve();
 let reconnectTimer = null;
 let hookInstalled = false;
@@ -64,7 +66,11 @@ function emit(payload) {
 }
 
 async function connectToHub() {
-  if (output !== null) return;
+  // 两个入口同时进来时后到的直接返回：否则会建出两条连接，后一条顶掉前一条，
+  // hub 却还附着在被顶掉的那条上，等它被回收就断开（实测每次启动首个连接
+  // 约 100ms 即断，疑似就是这个原因）。
+  if (output !== null || connecting) return;
+  connecting = true;
   try {
     const currentConnection = await Socket.connect({
       family: "ipv4",
@@ -78,6 +84,8 @@ async function connectToHub() {
     connection = null;
     output = null;
     scheduleReconnect();
+  } finally {
+    connecting = false;
   }
 }
 
