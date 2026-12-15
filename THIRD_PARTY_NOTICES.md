@@ -21,6 +21,9 @@ MiRemote-VibeCoding 项目自有源码采用 [MIT License](LICENSE)。该许可�
 - VB-Audio VB-CABLE：遵守 VB-Audio 的 Donationware 与再分发条款。
 - Frida Gadget：遵守 Frida 项目的许可条款。
 - WinUHid：遵守 WinUHid 项目及相关驱动的许可条款。
+- Microsoft Edge WebView2Loader.dll（`src-tauri/assets/webview2/`，1.0.3650.58，取自
+  Rust 依赖 webview2-com-sys 随附的文件）：遵守 Microsoft Edge WebView2 SDK 的许可
+  条款。
 - Rust、Tauri、Vue、npm/Cargo 依赖：分别遵守各软件包随附的许可证；具体依赖版本以
   `package-lock.json` 和 `src-tauri/Cargo.lock` 为准。
 - 仓库内其他标明作者、来源或许可证的第三方素材与文件：遵守文件自身或其来源附带的

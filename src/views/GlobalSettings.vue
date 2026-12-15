@@ -172,7 +172,7 @@ async function openExternal(url: string) {
           </div>
           <div class="about-item">
             <span class="about-label">语音输入范围</span>
-            <span class="about-value">Windows 微信输入法 · 启动语音输入 · 点按开/关</span>
+            <span class="about-value">Windows 微信输入法 · 点按开/关 / 按住说话</span>
           </div>
           <div class="about-item">
             <span class="about-label">技术栈</span>

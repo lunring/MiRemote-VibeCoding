@@ -6,7 +6,7 @@ import { useBridgeStore } from "../stores/bridge";
 import { useConfigStore } from "../stores/config";
 import DeviceStatus from "../components/DeviceStatus.vue";
 import KeyMappingStage from "../components/KeyMappingStage.vue";
-import type { DeviceConfig, KeyAction } from "../types";
+import type { DeviceConfig, KeyAction, TriggerMode } from "../types";
 import { vkDisplayName } from "../utils/vkDisplay";
 
 const bridge = useBridgeStore();
@@ -430,6 +430,17 @@ const voiceShortcutEnabled = computed({
   },
 });
 
+/** 触发方式要和微信输入法的“语音输入方式”一致，改完立即落盘 */
+const triggerMode = computed({
+  get: (): TriggerMode => config.value?.trigger_mode ?? "Toggle",
+  set: (v: TriggerMode) => {
+    if (!config.value) return;
+    config.value.trigger_mode = v;
+    cancelScheduledPersist();
+    void persistVoiceSettings();
+  },
+});
+
 const GAIN_MIN = -12;
 const GAIN_MAX = 30;
 const GAIN_STEP = 1;
@@ -466,7 +477,6 @@ let persistDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function persistVoiceSettings() {
   if (!config.value) return;
-  config.value.trigger_mode = "Toggle";
   const ok = await configStore.saveConfig(type, { ...config.value });
   if (!ok) {
     prependLog(
@@ -500,9 +510,15 @@ async function onMappingSave(cfg: DeviceConfig) {
   }
 }
 
-/** 微信输入法「启动语音输入」常用组合：左 Ctrl + 左 Win */
+/** 微信输入法语音输入常用组合：左 Ctrl + 左 Win（点按开/关和按住说话都可用） */
 const WECHAT_VOICE_VKS = [0xa2, 0x5b];
 
+const TRIGGER_MODE_LABEL: Record<TriggerMode, string> = {
+  Toggle: "点按开/关",
+  HoldToTalk: "按住说话",
+};
+
+/** 只写好快捷键映射，触发方式沿用当前选择 */
 async function applyWechatVoiceMapping() {
   if (!config.value) return;
   const action: KeyAction = { type: "ComboKey", value: [...WECHAT_VOICE_VKS] };
@@ -516,12 +532,11 @@ async function applyWechatVoiceMapping() {
     button_bindings: bindings,
     voice_hotkey: ["leftctrl", "leftwin"],
     voice_shortcut_enabled: true,
-    trigger_mode: "Toggle",
   };
+  const modeLabel = TRIGGER_MODE_LABEL[next.trigger_mode] ?? "点按开/关";
   config.value.button_bindings = bindings;
   config.value.voice_hotkey = next.voice_hotkey;
   config.value.voice_shortcut_enabled = true;
-  config.value.trigger_mode = "Toggle";
   cancelScheduledPersist();
   const ok = await configStore.saveConfig(type, next);
   if (!ok) {
@@ -534,8 +549,8 @@ async function applyWechatVoiceMapping() {
     }, 4000);
     return;
   }
-  setupApplyHint.value = "已应用：左 Ctrl + 左 Win，点按开/关";
-  prependLog("设置建议：已应用微信“启动语音输入”映射（左 Ctrl + 左 Win，点按开/关）");
+  setupApplyHint.value = `已应用：左 Ctrl + 左 Win，${modeLabel}`;
+  prependLog(`设置建议：已应用微信语音快捷键映射（左 Ctrl + 左 Win，${modeLabel}）`);
   window.setTimeout(() => {
     if (setupApplyHint.value.startsWith("已应用")) setupApplyHint.value = "";
   }, 4000);
@@ -1329,7 +1344,7 @@ function toggleConnection() {
           <article class="setup-ime-card">
             <header class="setup-ime-head">
               <h4>微信输入法</h4>
-              <span class="setup-ime-tag">仅支持 · 启动语音输入 + 点按开/关</span>
+              <span class="setup-ime-tag">仅支持微信输入法 · 点按开/关 或 按住说话</span>
             </header>
             <div class="setup-ime-warn" role="note">
               <p class="setup-ime-warn-title">
@@ -1344,13 +1359,14 @@ function toggleConnection() {
             </div>
             <ol class="setup-ime-steps">
               <li>
-                在微信输入法中将语音输入方式选择为 <strong>启动语音输入</strong>，不要选择“按住说话”。
+                在微信输入法里选一种<strong>语音输入方式</strong>，并在本软件的“触发方式”里选与它配对的那一项：
+                <strong>启动语音输入</strong> 配 <strong>点按开/关</strong>，<strong>按住说话</strong> 配
+                <strong>按住说话</strong>。两边不一致时，松开后语音会话会停不下来。
               </li>
               <li>
                 微信语音快捷键设为 <code>左 Ctrl + 左 Win</code>，本软件的 Mic 映射必须与它一致。
               </li>
-              <li>本软件固定使用 <strong>点按开/关</strong>：按下遥控器 Mic 自动启动，松开后自动停止并提交。</li>
-              <li>说话时仍需持续按住遥控器 Mic；“点按”指电脑端快捷键的发送方式。</li>
+              <li>按下遥控器 Mic 开始录音，松开后自动结束并提交；说话期间持续按住遥控器 Mic。</li>
             </ol>
             <div class="setup-ime-apply">
               <button
@@ -1529,21 +1545,21 @@ function toggleConnection() {
           </div>
 
           <div class="voice-toolbar-item">
-            <span class="voice-toolbar-label">触发模式</span>
+            <span class="voice-toolbar-label">触发方式</span>
             <select
-              v-model="config.trigger_mode"
+              v-model="triggerMode"
               class="form-select voice-toolbar-select"
-              disabled
-              aria-label="触发模式固定为点按开关"
+              aria-label="触发方式：点按开/关 或 按住说话"
             >
               <option value="Toggle">点按开/关</option>
+              <option value="HoldToTalk">按住说话</option>
             </select>
             <button
               ref="triggerInfoBtn"
               type="button"
               class="title-info voice-info"
               :aria-expanded="showTriggerTip"
-              aria-label="触发模式说明"
+              aria-label="触发方式说明"
               @mouseenter="openTriggerTip"
               @mouseleave="scheduleCloseTriggerTip"
               @focus="openTriggerTip"
@@ -1563,15 +1579,26 @@ function toggleConnection() {
                 @mouseleave="scheduleCloseTriggerTip"
               >
                 <p class="tip-lead">
-                  当前版本仅支持 Windows 微信输入法的“启动语音输入”，触发模式固定为点按开/关。
+                  这里要和微信输入法里的“语音输入方式”选成一对，两边不一致时语音会话会停不下来。
                 </p>
                 <div class="tip-block tip-on">
                   <div class="tip-badge">点按开/关</div>
                   <ul>
+                    <li>微信输入法选“启动语音输入”</li>
                     <li>按下语音键：点按一次快捷键，启动输入法</li>
                     <li>松开语音键：保留尾音后再点按一次，停止并提交</li>
                   </ul>
-                  <p class="tip-aside">微信输入法中不要选择“按住说话”。</p>
+                </div>
+                <div class="tip-block tip-off">
+                  <div class="tip-badge">按住说话</div>
+                  <ul>
+                    <li>微信输入法选“按住说话”</li>
+                    <li>按下语音键：按住快捷键，开始录音</li>
+                    <li>松开语音键：保留尾音后松开快捷键，结束并提交</li>
+                  </ul>
+                  <p class="tip-aside">
+                    松开即结束，不依赖“按下时输入法没有会话”，不存在按下/松开反过来这种切换错位。
+                  </p>
                 </div>
               </div>
             </Teleport>

@@ -39,12 +39,16 @@ impl Default for KeyAction {
 }
 
 /// 触发模式
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TriggerMode {
-    /// 点按开/关型：遥控器按下时点按一次启动，松开时再点按一次停止并提交
+    /// 点按开/关型（对应微信输入法的“启动语音输入”）：遥控器按下时点按一次启动，
+    /// 松开时再点按一次停止并提交
     Toggle,
-    /// 只用于兼容读取旧配置；载入和保存时都会迁移为 Toggle
+    /// 旧版按住模式的配置值，只用于兼容读取。现在的按住模式是 [`TriggerMode::HoldToTalk`]；
+    /// 读到旧值一律迁移为 Toggle
     Hold,
+    /// 按住说话型（对应微信输入法的“按住说话”）：遥控器按下时按住快捷键，松开时松开
+    HoldToTalk,
 }
 
 impl Default for TriggerMode {
@@ -240,9 +244,15 @@ impl ConfigManager {
             config.button_bindings.insert("voice".into(), wechat);
             config.voice_hotkey = Some(vec!["leftctrl".into(), "leftwin".into()]);
         }
-        // 当前版本只支持微信输入法“启动语音输入”的点按开/关方式。
-        // 旧版 Hold 配置在读取时自动迁移，避免继续进入未支持的按住分支。
-        config.trigger_mode = TriggerMode::Toggle;
+        Self::normalize_trigger_mode(config);
+    }
+
+    /// 旧版的 Hold 是给别的按住型输入法用的，不还原：读到就迁移为 Toggle。
+    /// 微信输入法的“按住说话”用 HoldToTalk。
+    fn normalize_trigger_mode(config: &mut DeviceConfig) {
+        if config.trigger_mode == TriggerMode::Hold {
+            config.trigger_mode = TriggerMode::Toggle;
+        }
     }
 
     /// 生成进程内唯一的临时文件路径（固定 tmp 名在并发保存时会互相覆盖）
@@ -259,7 +269,7 @@ impl ConfigManager {
     pub fn save_device_config(&self, device: &str, config: &DeviceConfig) -> Result<(), String> {
         let mut config = config.clone();
         if device == "xiaomi" {
-            config.trigger_mode = TriggerMode::Toggle;
+            Self::normalize_trigger_mode(&mut config);
             crate::bridges::xiaomi::key_mapping::sync_voice_from_mic_binding(&mut config);
         }
         let path = self.device_config_path(device);
@@ -452,6 +462,25 @@ mod tests {
             config.voice_hotkey,
             Some(vec!["leftctrl".to_string(), "leftwin".to_string()])
         );
+    }
+
+    #[test]
+    fn test_hold_to_talk_is_kept_but_bare_legacy_hold_migrates() {
+        let mut config = ConfigManager::default_config_for("xiaomi");
+        config.trigger_mode = TriggerMode::HoldToTalk;
+        ConfigManager::merge_xiaomi_defaults(&mut config);
+        assert_eq!(config.trigger_mode, TriggerMode::HoldToTalk);
+        ConfigManager::normalize_trigger_mode(&mut config);
+        assert_eq!(
+            config.trigger_mode,
+            TriggerMode::HoldToTalk,
+            "保存时不能把按住说话改回点按"
+        );
+
+        // 没有旧右 Alt 映射的旧版 Hold 同样迁移
+        config.trigger_mode = TriggerMode::Hold;
+        ConfigManager::normalize_trigger_mode(&mut config);
+        assert_eq!(config.trigger_mode, TriggerMode::Toggle);
     }
 
     #[test]

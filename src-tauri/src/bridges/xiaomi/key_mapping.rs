@@ -591,18 +591,403 @@ fn log_modifier_state(tag: &str) {
 #[cfg(not(target_os = "windows"))]
 fn log_modifier_state(_tag: &str) {}
 
-/// 点按开/关型输入法：发送一次完整 tap；ATVV 按下和松开边沿各调用一次。
-pub fn voice_shortcut_tap(app: &AppHandle, hold_ms: u64) {
-    let Some(config) = load_xiaomi_config(app) else {
-        return;
-    };
+/// 本进程最近一次"停止动作"的发出时刻（`voice_session_probe::now_ms`）：点按模式的停止点按，
+/// 或按住模式松开快捷键。按下时窗口若是在它之前出现的，就是刚被我们停掉、还在收尾的那个会话。
+static VOICE_LAST_STOP_MS: Mutex<Option<u64>> = Mutex::new(None);
+
+/// 遥控器 Mic 的原生 F5↓ 最近一次到达键盘钩子的时刻
+static NATIVE_F5_DOWN_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// 本进程最近一次松开语音快捷键的时刻（点按结束、按住结束都算）
+static VOICE_HOTKEY_RELEASED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// 点按模式下，会话窗口在点按后多久内出现才算启动成功
+const VOICE_START_CONFIRM: Duration = Duration::from_millis(1_000);
+/// 停止点按后等窗口消失的上限。带文字的会话收尾（投递文字）实测最长约 4 秒；
+/// 等得比它短就会把收尾中的会话当成没停掉再点一下——那一下反而开一个新会话。
+const VOICE_HIDE_WAIT: Duration = Duration::from_millis(5_000);
+/// 按下处理的总体时限：等上一次收尾、停掉别的途径开的会话、启动重试都算在里面
+const VOICE_PRESS_BUDGET: Duration = Duration::from_secs(8);
+/// 一次按下里启动、停止各最多点几次
+const VOICE_MAX_START_TAPS: u32 = 2;
+const VOICE_MAX_STOP_TAPS: u32 = 2;
+/// 按住模式按下快捷键前，等遥控器固件同时发出的原生 F5↓ 先到。它一般在遥控器按下后
+/// 几毫秒到达。
+const VOICE_F5_WAIT: Duration = Duration::from_millis(40);
+/// 按住模式里，上一次松开快捷键之后隔多久才允许再按（重试和下一次按下都算）。
+/// 2026-12-15 实测：间隔 80~250ms 的再按输入法一律不响应，隔 1.65s 才响应。
+const VOICE_HOLD_REPRESS_GAP: Duration = Duration::from_millis(500);
+
+/// 遥控器按下（点按模式）的结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceStart {
+    /// 输入法会话已启动（看到会话窗口出现）
+    Started,
+    /// 看不到会话窗口（不是微信输入法）：点了，但无从核对
+    Blind,
+    /// 没能启动
+    Failed,
+    /// 遥控器已经松开，按下处理中途放弃
+    Aborted,
+}
+
+fn voice_hotkey_vks(app: &AppHandle) -> Option<Vec<u16>> {
+    let config = load_xiaomi_config(app)?;
     if !config.voice_shortcut_enabled {
-        return;
+        return None;
     }
     let vks = resolve_voice_hotkey(&config);
     if vks.is_empty() {
-        return;
+        return None;
     }
+    Some(vks)
+}
+
+/// 按下时会话窗口可见，它是哪一种
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisibleSession {
+    /// 刚被我们的停止点按停掉、还在收尾（投递文字）：等窗口消失再启动
+    Closing,
+    /// 还在进行的会话，不是这次按下启动的（键盘、鼠标开的，或上一次没停掉）：先停掉
+    Live,
+}
+
+/// 以"我们最近一次停止点按"为界：窗口在它之前出现，就是被那次点按停掉的那个会话。
+fn classify_visible(shown_at: u64, last_stop_tap_at: Option<u64>) -> VisibleSession {
+    match last_stop_tap_at {
+        Some(stop) if shown_at < stop => VisibleSession::Closing,
+        _ => VisibleSession::Live,
+    }
+}
+
+/// 松开时要不要发停止点按：只停这次按下之后才出现的会话。
+/// 按下没能启动时盲目点一下恰恰会开一个空会话——遥控器已经不在录音，这个会话没人停，
+/// 下一次按下又把它关掉，从此按下/松开全反。按下之前就在的会话也不碰：分不清它还
+/// 活着还是只在收尾，对着收尾中的会话点一下同样会开新会话。
+fn release_stops(shown_at: Option<u64>, pressed_at: u64) -> bool {
+    shown_at.is_some_and(|shown_at| shown_at >= pressed_at)
+}
+
+/// 遥控器按下前把输入法收拾到"没有会话"：上一次的还在收尾就等它结束，别的途径开的
+/// （键盘、鼠标、上一次没停掉）先停掉。点按模式和按住模式共用。
+/// `Err` 表示没能做到（遥控器已松开 / 超时 / 停不掉）。
+fn voice_session_clear(
+    vks: &[u16],
+    stop_tap_hold_ms: u64,
+    deadline: Instant,
+    abort: &impl Fn() -> bool,
+    stop_taps: &mut u32,
+) -> Result<(), VoiceStart> {
+    use crate::bridges::xiaomi::voice_session_probe::{self as probe, WaitOutcome};
+
+    let left = || deadline.saturating_duration_since(Instant::now());
+    loop {
+        if abort() {
+            log::info!("XIAOMI VOICE press: aborted before any tap (remote released)");
+            return Err(VoiceStart::Aborted);
+        }
+        if left().is_zero() {
+            log::warn!("XIAOMI VOICE press: gave up, {VOICE_PRESS_BUDGET:?} budget spent");
+            return Err(VoiceStart::Failed);
+        }
+        let before = probe::refresh();
+        // `shown_at` 仅在窗口可见时有值
+        let Some(shown_at) = before.shown_at else {
+            return Ok(());
+        };
+        let shown_ms_ago = probe::now_ms().saturating_sub(shown_at);
+        if classify_visible(shown_at, *VOICE_LAST_STOP_MS.lock()) == VisibleSession::Closing {
+            log::info!(
+                "XIAOMI VOICE press: previous session still closing (window shown {shown_ms_ago}ms ago); waiting for it to hide"
+            );
+            match probe::wait_hidden(VOICE_HIDE_WAIT.min(left()), abort) {
+                WaitOutcome::Done => continue,
+                WaitOutcome::Aborted => {
+                    log::info!(
+                        "XIAOMI VOICE press: aborted while waiting for the previous session to close (remote released)"
+                    );
+                    return Err(VoiceStart::Aborted);
+                }
+                WaitOutcome::TimedOut => log::info!(
+                    "XIAOMI VOICE press: window still visible after {}ms; treating that session as still live",
+                    VOICE_HIDE_WAIT.as_millis()
+                ),
+            }
+        } else {
+            log::info!(
+                "XIAOMI VOICE press: a session is already active (window shown {shown_ms_ago}ms ago, not started by this press); stopping it first"
+            );
+        }
+        if *stop_taps >= VOICE_MAX_STOP_TAPS {
+            log::warn!("XIAOMI VOICE press: gave up, the active session would not stop");
+            return Err(VoiceStart::Failed);
+        }
+        *stop_taps += 1;
+        stop_tap(vks, stop_tap_hold_ms, "press-stop-foreign");
+        // 停掉没停掉都回到开头：没停掉按次数上限再点，停掉了也要确认窗口确实消失
+        if matches!(
+            probe::wait_hidden(VOICE_HIDE_WAIT.min(left()), abort),
+            WaitOutcome::Aborted
+        ) {
+            log::info!(
+                "XIAOMI VOICE press: aborted while waiting for the active session to stop (remote released)"
+            );
+            return Err(VoiceStart::Aborted);
+        }
+    }
+}
+
+/// 点按模式下遥控器按下要达成的状态：输入法有一个由这次按下启动的会话。
+/// 返回 None 表示语音快捷键没启用。
+///
+/// 每次点按都是开/关切换，所以先 [`voice_session_clear`]，再启动并等窗口出现确认；
+/// 没出现就再点一次。
+///
+/// `abort` 为真（遥控器已经松开）时长等待立即放弃。启动确认那一下不放弃：它最多
+/// [`VOICE_START_CONFIRM`]，而松开处理必须排在对它的判断之后，否则会赶在会话窗口
+/// 出现之前断定"没启动"。
+pub fn voice_session_ensure_on(
+    app: &AppHandle,
+    hold_ms: u64,
+    abort: impl Fn() -> bool,
+) -> Option<VoiceStart> {
+    use crate::bridges::xiaomi::voice_session_probe::{self as probe, WaitOutcome};
+
+    let began = Instant::now();
+    let vks = voice_hotkey_vks(app)?;
+    if !probe::refresh().known() {
+        // 看不到会话窗口（不是微信输入法）：无从核对，沿用盲点按
+        log::info!("XIAOMI VOICE toggle press: IME session window unknown; blind start tap");
+        tap(&vks, hold_ms, "press-blind");
+        return Some(VoiceStart::Blind);
+    }
+    let deadline = began + VOICE_PRESS_BUDGET;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let mut stop_taps = 0u32;
+    if let Err(e) = voice_session_clear(&vks, hold_ms, deadline, &abort, &mut stop_taps) {
+        return Some(e);
+    }
+    let mut start_taps = 0u32;
+    loop {
+        if start_taps >= VOICE_MAX_START_TAPS {
+            log::warn!(
+                "XIAOMI VOICE toggle press: gave up, session window never appeared after {start_taps} taps"
+            );
+            return Some(VoiceStart::Failed);
+        }
+        start_taps += 1;
+        // 和按住模式同理：快捷键是单独的修饰键时，原生 F5↓ 不能落在它后面
+        if !wait_native_f5_down(began) && start_taps == 1 {
+            log::info!(
+                "XIAOMI VOICE toggle press: native F5 down not seen within {}ms; tapping anyway",
+                VOICE_F5_WAIT.as_millis()
+            );
+        }
+        let tap_at = probe::now_ms();
+        tap(&vks, hold_ms, "press-start");
+        if matches!(
+            probe::wait_visible_since(tap_at, VOICE_START_CONFIRM.min(left()), &|| false),
+            WaitOutcome::Done
+        ) {
+            log::info!(
+                "XIAOMI VOICE toggle press: session started {}ms after tap (attempt {start_taps})",
+                probe::now_ms().saturating_sub(tap_at)
+            );
+            return Some(VoiceStart::Started);
+        }
+        log::info!(
+            "XIAOMI VOICE toggle press: session window not seen within {}ms (attempt {start_taps})",
+            VOICE_START_CONFIRM.as_millis()
+        );
+    }
+}
+
+/// 按住说话模式下遥控器按下要达成的状态：快捷键被按住，且输入法有一个由它启动的会话。
+/// 返回 None 表示语音快捷键没启用。没启动成功时快捷键一定是松开的，不会粘键。
+///
+/// 快捷键按住期间输入法一直录音，遥控器松开时由 `on_remote_button(…, false)` 松开。
+/// 同样先 [`voice_session_clear`]：对着已有的会话按下快捷键，输入法的反应不可预期。
+/// 按下去之后等会话窗口确认；没出现就松开，隔一会儿再按一次。遥控器已经松开就不再
+/// 重试：按住模式下松开快捷键就是停止，不会留下没人停的会话。`stop_tap_hold_ms`
+/// 只用于清场时的停止点按。
+pub fn voice_hold_start(
+    app: &AppHandle,
+    stop_tap_hold_ms: u64,
+    abort: impl Fn() -> bool,
+) -> Option<VoiceStart> {
+    use crate::bridges::xiaomi::voice_session_probe::{self as probe, WaitOutcome};
+
+    let vks = voice_hotkey_vks(app)?;
+    let began = Instant::now();
+    if !probe::refresh().known() {
+        // 看不到会话窗口（不是微信输入法）：无从核对，沿用盲按住
+        log::info!("XIAOMI VOICE hold press: IME session window unknown; holding the hotkey blind");
+        wait_native_f5_down(began);
+        press_voice_chord(&vks);
+        return Some(VoiceStart::Blind);
+    }
+    let deadline = began + VOICE_PRESS_BUDGET;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let mut stop_taps = 0u32;
+    if let Err(e) = voice_session_clear(&vks, stop_tap_hold_ms, deadline, &abort, &mut stop_taps)
+    {
+        return Some(e);
+    }
+    let mut attempts = 0u32;
+    loop {
+        if abort() {
+            log::info!("XIAOMI VOICE hold press: aborted before pressing the hotkey (remote released)");
+            return Some(VoiceStart::Aborted);
+        }
+        if attempts >= VOICE_MAX_START_TAPS || left().is_zero() {
+            log::warn!(
+                "XIAOMI VOICE hold press: gave up, session window never appeared after {attempts} presses"
+            );
+            return Some(VoiceStart::Failed);
+        }
+        attempts += 1;
+        // 输入法对"刚松开就再按"不响应，先隔够一会儿
+        let quiet_since = voice_hotkey_quiet_for(VOICE_HOLD_REPRESS_GAP);
+        wait_hotkey_quiet(VOICE_HOLD_REPRESS_GAP, &abort);
+        if !quiet_since {
+            log::info!(
+                "XIAOMI VOICE hold press: waited {}ms after the previous hotkey release",
+                began.elapsed().as_millis()
+            );
+        }
+        // 遥控器固件在按下 Mic 的同时发原生 F5。快捷键是单独的修饰键时，F5↓ 落在它后面
+        // 就成了组合键（Ctrl+F5），输入法不当成按住说话。先等 F5↓ 到达并被吞掉。
+        if !wait_native_f5_down(began) {
+            log::info!("XIAOMI VOICE hold press: native F5 down not seen within {}ms; pressing anyway", VOICE_F5_WAIT.as_millis());
+        }
+        let press_at = probe::now_ms();
+        if !press_voice_chord(&vks) {
+            log::warn!("XIAOMI VOICE hold press: could not press the hotkey");
+            return Some(VoiceStart::Failed);
+        }
+        match probe::wait_visible_since(press_at, VOICE_START_CONFIRM.min(left()), &abort) {
+            WaitOutcome::Done => {
+                log::info!(
+                    "XIAOMI VOICE hold press: session started {}ms after the hotkey went down (attempt {attempts})",
+                    probe::now_ms().saturating_sub(press_at)
+                );
+                return Some(VoiceStart::Started);
+            }
+            WaitOutcome::Aborted => {
+                let _ = release_voice_shortcut();
+                log::info!(
+                    "XIAOMI VOICE hold press: aborted while waiting for the session to start (remote released)"
+                );
+                return Some(VoiceStart::Aborted);
+            }
+            WaitOutcome::TimedOut => {}
+        }
+        log::info!(
+            "XIAOMI VOICE hold press: session window not seen within {}ms (attempt {attempts}); releasing and pressing again",
+            VOICE_START_CONFIRM.as_millis()
+        );
+        let _ = release_voice_shortcut();
+    }
+}
+
+/// 等遥控器 Mic 的原生 F5↓ 先到达键盘钩子（最多 [`VOICE_F5_WAIT`]），返回是否等到。
+/// 快捷键是单独的修饰键（如左 Ctrl）时这一步不能省：F5↓ 落在它后面，输入法看到的是
+/// "Ctrl 按下后又按了 F5"，当成普通组合键，不启动按住说话。2026-12-15 实测：F5↓ 先到的
+/// 3 次全部启动，Ctrl 先按、7ms 后 F5↓ 才到的那次没启动。
+fn wait_native_f5_down(began: Instant) -> bool {
+    let deadline = began + VOICE_F5_WAIT;
+    while !native_f5_down_seen_since(began) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+/// 由特殊键钩子上报：吞掉了一次遥控器 Mic 的原生 F5 按下（含系统连发）。
+pub fn note_native_f5_down() {
+    *NATIVE_F5_DOWN_AT.lock() = Some(Instant::now());
+}
+
+fn native_f5_down_seen_since(since: Instant) -> bool {
+    NATIVE_F5_DOWN_AT.lock().is_some_and(|at| at >= since)
+}
+
+/// 上一次松开语音快捷键之后还没隔满 `gap`。
+fn voice_hotkey_quiet_for(gap: Duration) -> bool {
+    VOICE_HOTKEY_RELEASED_AT
+        .lock()
+        .is_none_or(|released| released.elapsed() >= gap)
+}
+
+fn wait_hotkey_quiet(gap: Duration, abort: &impl Fn() -> bool) {
+    while !abort() && !voice_hotkey_quiet_for(gap) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn note_hotkey_released() {
+    *VOICE_HOTKEY_RELEASED_AT.lock() = Some(Instant::now());
+}
+
+/// 按下并保持住快捷键。上一轮异常遗留的按住状态先松开，否则这次按下没有沿。
+fn press_voice_chord(vks: &[u16]) -> bool {
+    if press_voice_shortcut(vks).is_some() {
+        return true;
+    }
+    let _ = release_voice_shortcut();
+    std::thread::sleep(VOICE_HOLD_REPRESS_GAP);
+    press_voice_shortcut(vks).is_some()
+}
+
+/// 点按模式下遥控器松开要达成的状态：没有由这次按下启动的会话。
+/// 返回停止点按的发出时刻；None 表示没点（快捷键没启用，或没有该停的会话）。
+pub fn voice_session_ensure_off(app: &AppHandle, hold_ms: u64, pressed_at: u64) -> Option<u64> {
+    use crate::bridges::xiaomi::voice_session_probe;
+
+    let vks = voice_hotkey_vks(app)?;
+    let before = voice_session_probe::refresh();
+    if !before.known() {
+        // 看不到会话窗口（不是微信输入法）：无从核对，沿用盲点按
+        log::info!("XIAOMI VOICE toggle release: IME session window unknown; blind stop tap");
+        return Some(stop_tap(&vks, hold_ms, "release-blind"));
+    }
+    if !release_stops(before.shown_at, pressed_at) {
+        log::info!(
+            "XIAOMI VOICE toggle release: stop tap skipped ({})",
+            if before.shown_at.is_some() {
+                "the visible session started before this press"
+            } else {
+                "no session window visible: nothing started by this press, or it already ended"
+            }
+        );
+        return None;
+    }
+    Some(stop_tap(&vks, hold_ms, "release-stop"))
+}
+
+/// 补发一次停止点按（松开后的异步核对用）。返回发出时刻；快捷键没启用时为 None。
+pub fn voice_stop_tap(app: &AppHandle, hold_ms: u64, reason: &str) -> Option<u64> {
+    let vks = voice_hotkey_vks(app)?;
+    Some(stop_tap(&vks, hold_ms, reason))
+}
+
+fn stop_tap(vks: &[u16], hold_ms: u64, reason: &str) -> u64 {
+    let tap_at = crate::bridges::xiaomi::voice_session_probe::now_ms();
+    note_voice_stop_action();
+    tap(vks, hold_ms, reason);
+    tap_at
+}
+
+/// 记下"刚刚做了停止动作"的时刻：点按模式的停止点按、按住模式松开快捷键之后都调。
+/// 下一次按下据此把还在收尾的旧会话认成"收尾中"（等它消失），而不是"别的途径开的"（去停它）。
+pub fn note_voice_stop_action() {
+    *VOICE_LAST_STOP_MS.lock() = Some(crate::bridges::xiaomi::voice_session_probe::now_ms());
+}
+
+/// 发送一次完整点按（含诊断日志）。`reason` 进日志，说明这次点按想干什么。
+fn tap(vks: &[u16], hold_ms: u64, reason: &str) {
     // 诊断:记录点按落点的前台进程。若微信未响应点按,据此区分
     // "被前台窗口吞掉(提权窗口/UIPI)"与"输入法自身冷启动未响应"。
     log_foreground_target("XIAOMI VOICE TAP target");
@@ -613,7 +998,10 @@ pub fn voice_shortcut_tap(app: &AppHandle, hold_ms: u64) {
     let _ = release_voice_shortcut();
     begin_ime_wakeup_watch();
     let tap_at = Instant::now();
-    let virtual_hid = voice_tap_inject(&vks, hold_ms);
+    let session_before =
+        crate::bridges::xiaomi::voice_session_probe::snapshot().visible;
+    let virtual_hid = voice_tap_inject(vks, hold_ms);
+    note_hotkey_released();
     log_modifier_state("post-tap");
     // 诊断:输入法是否认出了这次组合键——认出后它会回注唤醒键。
     // `none` = 没认出(多半被同时按着的其它键污染)，`seen` 却没唤出则是会话侧的问题。
@@ -622,7 +1010,7 @@ pub fn voice_shortcut_tap(app: &AppHandle, hold_ms: u64) {
         crate::bridges::xiaomi::special_keys::is_hook_armed(),
     );
     log::info!(
-        "XIAOMI VOICE SHORTCUT TAP (click) backend={} vks={vks:?} hold_ms={} ime_wakeup_key={wakeup}",
+        "XIAOMI VOICE SHORTCUT TAP ({reason}) backend={} vks={vks:?} hold_ms={} ime_wakeup_key={wakeup} ime_session_before={session_before}",
         if virtual_hid { "winuhid" } else { "sendinput" },
         hold_ms.clamp(20, 1_000)
     );
@@ -761,6 +1149,7 @@ fn release_voice_shortcut() -> Option<VoiceInjectBackend> {
         }
         VoiceInjectBackend::SendInput => key_chord(&state.vks, true),
     }
+    note_hotkey_released();
     Some(state.backend)
 }
 
@@ -1186,10 +1575,40 @@ fn send_chord(leading_release: &[u16], vks: &[u16], key_up: bool) {
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
-    use super::{build_chord_inputs, VoiceF5Cycle, EXTRA_INFO, VK_F5};
+    use super::{
+        build_chord_inputs, classify_visible, release_stops, VisibleSession, VoiceF5Cycle,
+        EXTRA_INFO, VK_F5,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
     };
+
+    #[test]
+    fn session_older_than_our_last_stop_tap_is_still_closing() {
+        // 上一轮：会话出现(300) → 松开的停止点按(2000) → 带文字时要到 6000 左右才收完尾。
+        // 这期间再按下：只能等，不能再点——对着收尾中的会话点一下会开一个新会话
+        assert_eq!(classify_visible(300, Some(2_000)), VisibleSession::Closing);
+    }
+
+    #[test]
+    fn session_newer_than_our_last_stop_tap_is_live() {
+        // 2026-12-14 16:39 的事故现场：键盘开的会话被遥控器按下停掉（停止点按 t=5000），
+        // 松开的点按反而开了个空会话（出现时刻在 t 之后）。再按下时它算还在进行的会话，
+        // 要先停掉再启动，而不是把这次按下也浪费成一次"关"
+        assert_eq!(classify_visible(5_300, Some(5_000)), VisibleSession::Live);
+        // 从没发过停止点按：应用启动时就已经在的会话同理
+        assert_eq!(classify_visible(100, None), VisibleSession::Live);
+    }
+
+    #[test]
+    fn release_only_stops_a_session_started_by_this_press() {
+        // 正常：按下(1000) → 会话出现(1300) → 松开：停
+        assert!(release_stops(Some(1_300), 1_000));
+        // 按下没能启动：松开时没有窗口 → 不点（点了反而开一个没人停的空会话）
+        assert!(!release_stops(None, 1_000));
+        // 按下之前就在的会话（键盘开的，按下处理没能接管）：松开不碰
+        assert!(!release_stops(Some(400), 1_000));
+    }
 
     fn parts(input: &INPUT) -> (u16, KEYBD_EVENT_FLAGS, usize) {
         // INPUT_0 是 union，读取成员需要 unsafe
@@ -1279,34 +1698,102 @@ mod tests {
     }
 
     /// 真机 + 微信输入法（启动语音输入快捷键设为 左Ctrl+左Win）下手动运行：
-    /// 会向桌面真实注入两次 Ctrl+Win 点按，把输入法的语音会话开一次再关一次（净状态不变），
-    /// 以输入法回注的唤醒键为判据，确认它认得「F5 抬起与组合键同批」的按下序列。
-    /// 本机实测：停止请求在组合键抬起时生效，距开始 0.5–2.2s 均被接受，这里取 1.5s。
+    /// 会向桌面真实注入 Ctrl+Win 点按，把输入法的语音会话开一次再关一次（净状态不变），
+    /// 以语音会话窗口的出现/消失为判据，确认它认得「F5 抬起与组合键同批」的按下序列。
+    /// 唤醒键（VK_NONAME）不能当判据：微信输入法 3.0.4.16 起不再回注。
     ///
     /// 运行: cargo test --lib voice_tap_is_recognized_by_ime -- --ignored --nocapture
     #[test]
     #[ignore = "注入真实按键，需在装有微信输入法的桌面上手动运行"]
     fn voice_tap_is_recognized_by_ime() {
-        use crate::bridges::xiaomi::special_keys::{
-            is_hook_armed, start_special_key_hook, stop_special_key_hook,
-        };
-        use super::{begin_ime_wakeup_watch, ime_wakeup_key_seen, voice_tap_inject};
-        use std::time::{Duration, Instant};
+        use crate::bridges::xiaomi::voice_session_probe::{self as probe, WaitOutcome};
+        use super::voice_tap_inject;
+        use std::time::Duration;
 
-        start_special_key_hook();
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(is_hook_armed(), "需要特殊键钩子在跑才能观察输入法的唤醒键");
-        for _ in 0..2 {
-            begin_ime_wakeup_watch();
-            let tap_at = Instant::now();
+        probe::start();
+        let before = probe::refresh();
+        assert!(
+            before.known(),
+            "没找到微信输入法的语音会话窗口（类 wetype.flutter.setting、标题 语音输入）"
+        );
+        assert!(!before.visible, "已经有一个语音会话在进行，不能在它上面点按");
+        let never = || false;
+        for attempt in 1..=2 {
+            let tap_at = probe::now_ms();
             voice_tap_inject(&[0xA2, 0x5B], 200);
-            assert_eq!(
-                ime_wakeup_key_seen(tap_at, true),
-                "seen",
-                "输入法没有认出带前置 F5 抬起的同批组合键"
+            let started = probe::wait_visible_since(tap_at, Duration::from_millis(1_000), &never);
+            println!(
+                "attempt {attempt}: session window {started:?} {}ms after the start tap",
+                probe::now_ms() - tap_at
             );
-            std::thread::sleep(Duration::from_millis(1500));
+            assert_eq!(
+                started,
+                WaitOutcome::Done,
+                "输入法没有认出带前置 F5 抬起的同批组合键（会话窗口没出现）"
+            );
+
+            let stop_at = probe::now_ms();
+            voice_tap_inject(&[0xA2, 0x5B], 200);
+            let stopped = probe::wait_hidden(Duration::from_secs(5), &never);
+            println!(
+                "attempt {attempt}: session window {stopped:?} {}ms after the stop tap",
+                probe::now_ms() - stop_at
+            );
+            assert_eq!(stopped, WaitOutcome::Done, "停止点按后会话窗口没有消失");
         }
-        stop_special_key_hook();
+    }
+
+    /// 按住说话模式的真机验证（手动运行，同样会向桌面真实注入 Ctrl+Win）：
+    /// 按住组合键 → 会话窗口出现；保持 2 秒期间它一直在；松开 → 它消失。
+    /// 要先把微信输入法的“语音输入方式”切到“按住说话”：停在“启动语音输入”时按住再松开
+    /// 只算按了一下，会话不会结束（2026-12-15 实测），这个测试会失败。
+    ///
+    /// 运行: cargo test --lib voice_hold_is_recognized_by_ime -- --ignored --nocapture
+    #[test]
+    #[ignore = "注入真实按键，需在装有微信输入法（按住说话）的桌面上手动运行"]
+    fn voice_hold_is_recognized_by_ime() {
+        use crate::bridges::xiaomi::voice_session_probe::{self as probe, WaitOutcome};
+        use super::{press_voice_chord, release_voice_shortcut};
+        use std::time::Duration;
+
+        probe::start();
+        let before = probe::refresh();
+        assert!(
+            before.known(),
+            "没找到微信输入法的语音会话窗口（类 wetype.flutter.setting、标题 语音输入）"
+        );
+        assert!(!before.visible, "已经有一个语音会话在进行，不能在它上面按");
+        let never = || false;
+
+        let press_at = probe::now_ms();
+        assert!(press_voice_chord(&[0xA2, 0x5B]), "组合键没能按下");
+        let started = probe::wait_visible_since(press_at, Duration::from_millis(1_000), &never);
+        println!(
+            "hold: session window {started:?} {}ms after the hotkey went down",
+            probe::now_ms() - press_at
+        );
+        assert_eq!(started, WaitOutcome::Done, "按住组合键后会话窗口没出现");
+
+        std::thread::sleep(Duration::from_millis(2_000));
+        assert!(probe::refresh().visible, "按住期间会话窗口不该消失");
+
+        let stop_at = probe::now_ms();
+        let backend = release_voice_shortcut();
+        println!("hold: released via {backend:?}");
+        let stopped = probe::wait_hidden(Duration::from_secs(5), &never);
+        if stopped != WaitOutcome::Done {
+            // 没结束：收拾干净再报错，别在桌面上留一个没人停的会话
+            super::voice_tap_inject(&[0xA2, 0x5B], 200);
+            let _ = probe::wait_hidden(Duration::from_secs(3), &never);
+        }
+        println!(
+            "hold: session window {stopped:?} {}ms after the hotkey went up",
+            probe::now_ms() - stop_at
+        );
+        assert_eq!(
+            stopped,
+            WaitOutcome::Done,
+            "松开组合键后会话窗口没有消失（微信输入法的语音输入方式是不是还停在“启动语音输入”？）"
+        );
     }
 }

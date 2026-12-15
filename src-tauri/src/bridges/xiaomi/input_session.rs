@@ -12,7 +12,7 @@ use crate::bridges::xiaomi::key_log::{
 use crate::bridges::xiaomi::key_mapping;
 use crate::config::manager::{ConfigManager, TriggerMode};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -1034,7 +1034,7 @@ static ACTIVE_VOICE_STATE: Mutex<Option<Arc<Mutex<AtvvVoiceState>>>> = Mutex::ne
 const VOICE_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "windows")]
-fn check_voice_watchdog(app: &AppHandle, gate: &KeyEmitGate) {
+fn check_voice_watchdog(app: &AppHandle, gate: &Arc<KeyEmitGate>) {
     let Some(state) = ACTIVE_VOICE_STATE
         .lock()
         .ok()
@@ -1091,23 +1091,41 @@ fn atvv_write_tx(
 /// 点击开/关型输入法在遥控器松开后继续播放尾帧，再关闭输入法会话。
 /// 与 Python 参考实现保持一致，避免最后一个字被截断。
 const VOICE_TOGGLE_DRAIN_MS: u64 = 120;
-/// 点按开/关模式的一次完整快捷键保持时间。70ms 在本机微信输入法上可能被漏识别；
-/// 200ms 更接近人工点按，同时仍远短于一次正常说话会话。
+/// 点按开/关模式的一次完整快捷键保持时间（按住模式清场用的停止点按也用它）。70ms 在本机
+/// 微信输入法上可能被漏识别；200ms 更接近人工点按，同时仍远短于一次正常说话会话。
 const VOICE_TOGGLE_TAP_HOLD_MS: u64 = 200;
-const VOICE_HOLD_DRAIN_MS: u64 = 40;
+/// 按住说话模式松开快捷键前留给尾音的时间。点按模式是 120ms 排空 + 200ms 点按保持，
+/// 输入法实际在松开后约 320ms 才停；这里取中，别把最后一个字截掉，也别多录太久环境音。
+const VOICE_HOLD_DRAIN_MS: u64 = 150;
 
 /// WinRT 的 ValueChanged 回调可能落在不同线程。用 ticket 保证 MIC ON/OFF 严格按
 /// 到达顺序执行，避免上一轮的停止 TAP 穿插到下一轮启动 TAP 中间。
+/// ticket 在回调线程上领（到达顺序在这里定），处理放到独立线程：点按模式要等输入法
+/// 会话窗口出现/消失，可能长达数秒，不能占着 WinRT 回调线程。
 static VOICE_EDGE_NEXT: AtomicU64 = AtomicU64::new(0);
 static VOICE_EDGE_SERVING: Mutex<u64> = Mutex::new(0);
 static VOICE_EDGE_READY: Condvar = Condvar::new();
+
+/// 已经处理过的按下/松开数。松开后的异步核对靠它发现"用户已经又开始一轮"。
+static VOICE_GESTURE: AtomicU64 = AtomicU64::new(0);
+/// 松开已经到达、但还没轮到它处理（前一个按下处理还在跑）。让还在长等待里的
+/// 按下处理尽快收手。
+static VOICE_RELEASE_QUEUED: AtomicBool = AtomicBool::new(false);
+/// 这次按下开始处理的时刻（`voice_session_probe::now_ms`）；松开时据此判断
+/// 输入法的会话是不是这次按下启动的。
+static VOICE_PRESSED_AT_MS: parking_lot::Mutex<Option<u64>> = parking_lot::Mutex::new(None);
+/// 这次按下处理时配置的是哪种模式。松开按它走，中途改了设置也不会两头上不一样。
+static VOICE_PRESSED_TOGGLE: AtomicBool = AtomicBool::new(true);
 
 struct VoiceEdgeTurn {
     ticket: u64,
 }
 
-fn wait_voice_edge_turn() -> VoiceEdgeTurn {
-    let ticket = VOICE_EDGE_NEXT.fetch_add(1, Ordering::Relaxed);
+fn take_voice_edge_ticket() -> u64 {
+    VOICE_EDGE_NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn wait_voice_edge_ticket(ticket: u64) -> VoiceEdgeTurn {
     let mut serving = VOICE_EDGE_SERVING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1128,6 +1146,22 @@ impl Drop for VoiceEdgeTurn {
             *serving = serving.wrapping_add(1);
             VOICE_EDGE_READY.notify_all();
         }
+    }
+}
+
+/// 轮到 `ticket` 时在独立线程上执行 `body`。
+fn run_voice_edge(ticket: u64, body: impl Fn() + Send + Clone + 'static) {
+    let worker = body.clone();
+    let spawned = std::thread::Builder::new()
+        .name("voice-edge".into())
+        .spawn(move || {
+            let _edge_turn = wait_voice_edge_ticket(ticket);
+            worker();
+        });
+    if spawned.is_err() {
+        // 起不了线程就原地处理，总比丢了这次按下/松开强
+        let _edge_turn = wait_voice_edge_ticket(ticket);
+        body();
     }
 }
 
@@ -1153,9 +1187,22 @@ fn reset_pcm_session(state: &Arc<Mutex<AtvvVoiceState>>, clear_frames: bool) {
 }
 
 /// 遥控语音键按下：传声 + 按模式注入快捷键
-fn on_voice_remote_press(app: &AppHandle, gate: &KeyEmitGate, state: &Arc<Mutex<AtvvVoiceState>>) {
-    let _edge_turn = wait_voice_edge_turn();
-    let toggle = voice_trigger_is_toggle(app);
+fn on_voice_remote_press(
+    app: &AppHandle,
+    gate: &Arc<KeyEmitGate>,
+    state: &Arc<Mutex<AtvvVoiceState>>,
+) {
+    let ticket = take_voice_edge_ticket();
+    let (app, gate, state) = (app.clone(), Arc::clone(gate), Arc::clone(state));
+    run_voice_edge(ticket, move || {
+        voice_remote_press(app.clone(), gate.clone(), state.clone())
+    });
+}
+
+fn voice_remote_press(app: AppHandle, gate: Arc<KeyEmitGate>, state: Arc<Mutex<AtvvVoiceState>>) {
+    VOICE_GESTURE.fetch_add(1, Ordering::SeqCst);
+    VOICE_RELEASE_QUEUED.store(false, Ordering::Release);
+    let toggle = voice_trigger_is_toggle(&app);
     {
         let Ok(mut st) = state.lock() else {
             return;
@@ -1168,36 +1215,116 @@ fn on_voice_remote_press(app: &AppHandle, gate: &KeyEmitGate, state: &Arc<Mutex<
         st.session_activity = Some(Instant::now());
     }
 
-    reset_pcm_session(state, true);
-    notify_voice_phase(app, gate, true);
+    reset_pcm_session(&state, true);
+    notify_voice_phase(&app, &gate, true);
     if !crate::bridges::xiaomi::voice_pcm::is_ready() {
         crate::bridges::xiaomi::voice_pcm::warmup_async();
     }
     crate::bridges::xiaomi::voice_meter::set_session(true);
 
-    if toggle {
-        // 点按开/关：遥控器按下边沿立即发送一次完整 Ctrl+Win 点击。
-        // 这里只保持快捷键 200ms 后松开；遥控器仍按住时仅继续传输音频。
-        log::info!(
-            "XIAOMI ATVV AUDIO_START toggle-mode → shortcut TAP begin hold_ms={VOICE_TOGGLE_TAP_HOLD_MS}"
-        );
-        // 遥控器固件在按下 Mic 的同时发原生 F5，微信输入法只要认为 F5 还按着就不认
-        // Ctrl+Win。voice_shortcut_tap 会把 F5 抬起与组合键按下放进同一批 SendInput，
-        // 原生 F5（含系统连发）插不进两者之间。HID Tap 在 WUDFHost 层的擦除并不
-        // 生效，原生 F5 会照常进入键盘栈，靠 special_keys 的 LL hook 关联 ATVV 后吞掉。
-        key_mapping::voice_shortcut_tap(app, VOICE_TOGGLE_TAP_HOLD_MS);
-        log::info!("XIAOMI ATVV AUDIO_START toggle-mode → shortcut TAP complete");
+    // 两种模式都要让输入法进入"有会话"，也都不能假定按下时它没有会话（键盘/鼠标先开了、
+    // 上一次没收完尾）：先清场，再看着会话窗口确认启动，没起来重来一次。
+    // 点按开/关：点按一次，200ms 后松开；遥控器仍按住时仅继续传输音频。
+    // 按住说话：快捷键一直按住到遥控器松开。
+    let pressed_at = crate::bridges::xiaomi::voice_session_probe::now_ms();
+    *VOICE_PRESSED_AT_MS.lock() = Some(pressed_at);
+    VOICE_PRESSED_TOGGLE.store(toggle, Ordering::Release);
+    let mode = if toggle { "toggle-mode" } else { "hold-mode" };
+    log::info!("XIAOMI ATVV AUDIO_START {mode} → ensure IME session ON begin");
+    // 遥控器固件在按下 Mic 的同时发原生 F5，微信输入法只要认为 F5 还按着就不认
+    // Ctrl+Win。两种模式都把 F5 抬起与组合键按下放进同一批输入，原生 F5（含系统连发）
+    // 插不进两者之间。HID Tap 在 WUDFHost 层的擦除并不生效，原生 F5 会照常进入键盘栈，
+    // 靠 special_keys 的 LL hook 关联 ATVV 后吞掉。
+    use crate::bridges::xiaomi::key_mapping::VoiceStart;
+    let abort = || VOICE_RELEASE_QUEUED.load(Ordering::Acquire);
+    let started = if toggle {
+        key_mapping::voice_session_ensure_on(&app, VOICE_TOGGLE_TAP_HOLD_MS, abort)
     } else {
-        key_mapping::on_remote_button(app, "mic", true);
-        log::info!("XIAOMI ATVV AUDIO_START hold-mode → shortcut DOWN (held)");
+        key_mapping::voice_hold_start(&app, VOICE_TOGGLE_TAP_HOLD_MS, abort)
+    };
+    let outcome = match started {
+        Some(VoiceStart::Started) => "ON (confirmed)",
+        Some(VoiceStart::Blind) => "ON (unverified: no IME session window known)",
+        Some(VoiceStart::Failed) => "NOT started",
+        Some(VoiceStart::Aborted) => "NOT started (remote released early)",
+        None => "no tap (voice shortcut disabled)",
+    };
+    log::info!("XIAOMI ATVV AUDIO_START {mode} → session {outcome}");
+    match started {
+        Some(VoiceStart::Started) if toggle => hint_if_ime_is_hold_to_talk(
+            app.clone(),
+            Arc::clone(&state),
+            VOICE_GESTURE.load(Ordering::SeqCst),
+        ),
+        Some(VoiceStart::Failed) => emit_message(
+            &app,
+            "语音输入没有启动：重试后仍没看到输入法的语音窗口。若微信输入法已改为“按住说话”，请把本软件的“触发方式”也改成“按住说话”",
+        ),
+        _ => {}
+    }
+}
+
+/// 点按模式下，启动点按之后会话窗口很快就自己消失、而遥控器还按着：输入法多半设在
+/// "按住说话"——对它来说点按就是按下即松开，会话刚开始就结束。提醒用户把本软件的
+/// 触发方式也改成按住说话。最多两分钟提示一次。
+fn hint_if_ime_is_hold_to_talk(app: AppHandle, state: Arc<Mutex<AtvvVoiceState>>, gesture: u64) {
+    use crate::bridges::xiaomi::voice_session_probe::{self as probe, WaitOutcome};
+    /// 点按模式的正常会话会一直开到遥控器松开；输入法在"按住说话"时点按后半秒内就结束
+    const QUICK_END: Duration = Duration::from_millis(1_500);
+    const HINT_GAP: Duration = Duration::from_secs(120);
+    static LAST_HINT: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+
+    let spawned = std::thread::Builder::new()
+        .name("voice-quick-end-hint".into())
+        .spawn(move || {
+            let released = || VOICE_GESTURE.load(Ordering::SeqCst) != gesture;
+            if probe::wait_hidden(QUICK_END, &released) != WaitOutcome::Done {
+                return;
+            }
+            let still_pressed = state.lock().map(|st| st.remote_pressed).unwrap_or(false);
+            if !still_pressed {
+                return;
+            }
+            let now = Instant::now();
+            let due = LAST_HINT
+                .lock()
+                .is_none_or(|last| now.duration_since(last) >= HINT_GAP);
+            if due {
+                *LAST_HINT.lock() = Some(now);
+                log::info!(
+                    "XIAOMI VOICE toggle press: IME session ended by itself while the remote is still held (IME probably in hold-to-talk mode); hinting"
+                );
+                emit_message(
+                    &app,
+                    "语音会话刚开始就结束了：微信输入法的语音输入方式似乎是“按住说话”。请把本软件的“触发方式”也改成“按住说话”",
+                );
+            }
+        });
+    if spawned.is_err() {
+        log::debug!("XIAOMI VOICE toggle press: could not start the quick-end hint thread");
     }
 }
 
 /// 遥控语音键抬起：排空尾帧、结束传声，再按模式点按停止或释放快捷键
-fn on_voice_remote_release(app: &AppHandle, gate: &KeyEmitGate, state: &Arc<Mutex<AtvvVoiceState>>) {
-    let _edge_turn = wait_voice_edge_turn();
+fn on_voice_remote_release(
+    app: &AppHandle,
+    gate: &Arc<KeyEmitGate>,
+    state: &Arc<Mutex<AtvvVoiceState>>,
+) {
+    // 先登记再排队：前一个按下处理可能还在等输入法的会话启动，它该就此收手
+    VOICE_RELEASE_QUEUED.store(true, Ordering::Release);
+    let ticket = take_voice_edge_ticket();
+    let (app, gate, state) = (app.clone(), Arc::clone(gate), Arc::clone(state));
+    run_voice_edge(ticket, move || {
+        voice_remote_release(app.clone(), gate.clone(), state.clone())
+    });
+}
+
+fn voice_remote_release(app: AppHandle, gate: Arc<KeyEmitGate>, state: Arc<Mutex<AtvvVoiceState>>) {
     use crate::bridges::xiaomi::voice_pcm;
-    let toggle = voice_trigger_is_toggle(app);
+    VOICE_GESTURE.fetch_add(1, Ordering::SeqCst);
+    VOICE_RELEASE_QUEUED.store(false, Ordering::Release);
+    let toggle = VOICE_PRESSED_TOGGLE.load(Ordering::Acquire);
     {
         let Ok(mut st) = state.lock() else {
             return;
@@ -1226,22 +1353,113 @@ fn on_voice_remote_release(app: &AppHandle, gate: &KeyEmitGate, state: &Arc<Mute
     }
     voice_pcm::end_session();
 
-    notify_voice_phase(app, gate, false);
+    notify_voice_phase(&app, &gate, false);
 
     if toggle {
-        // 点按开/关：尾音与音频会话均结束后，再发送第二次完整点击来停止并提交。
+        // 点按开/关：尾音与音频会话均结束后，让输入法回到"没有会话"。
+        // 只在会话是这次按下启动的时候才点停止：按下没能启动时盲目点一下反而会开一个
+        // 没人停的空会话，下一次按下又把它关掉——按下/松开从此全反。
+        let pressed_at = VOICE_PRESSED_AT_MS.lock().take().unwrap_or(0);
         log::info!(
-            "XIAOMI ATVV AUDIO_STOP toggle-mode → shortcut TAP begin drain_ms={drain_ms} hold_ms={VOICE_TOGGLE_TAP_HOLD_MS}"
+            "XIAOMI ATVV AUDIO_STOP toggle-mode → ensure IME session OFF begin drain_ms={drain_ms} hold_ms={VOICE_TOGGLE_TAP_HOLD_MS}"
         );
-        key_mapping::voice_shortcut_tap(app, VOICE_TOGGLE_TAP_HOLD_MS);
-        log::info!("XIAOMI ATVV AUDIO_STOP toggle-mode → shortcut TAP complete");
+        if let Some(stop_tap_at) =
+            key_mapping::voice_session_ensure_off(&app, VOICE_TOGGLE_TAP_HOLD_MS, pressed_at)
+        {
+            log::info!("XIAOMI ATVV AUDIO_STOP toggle-mode → stop tap sent");
+            verify_voice_session_stopped(
+                app.clone(),
+                stop_tap_at,
+                VOICE_GESTURE.load(Ordering::SeqCst),
+                false,
+            );
+        } else {
+            log::info!("XIAOMI ATVV AUDIO_STOP toggle-mode → stop tap skipped");
+        }
     } else {
-        key_mapping::on_remote_button(app, "mic", false);
-        log::info!("XIAOMI ATVV AUDIO_STOP hold-mode → shortcut UP drain_ms={drain_ms}");
+        // 按住说话：松开快捷键，输入法随之结束会话。记下这个时刻，下一次按下才能把
+        // 还在收尾的这个会话认成"收尾中"（等它消失），而不是去停它。
+        key_mapping::note_voice_stop_action();
+        let stop_at = crate::bridges::xiaomi::voice_session_probe::now_ms();
+        key_mapping::on_remote_button(&app, "mic", false);
+        log::info!("XIAOMI ATVV AUDIO_STOP hold-mode → hotkey released drain_ms={drain_ms}");
+        verify_voice_session_stopped(
+            app.clone(),
+            stop_at,
+            VOICE_GESTURE.load(Ordering::SeqCst),
+            true,
+        );
     }
 
     crate::bridges::xiaomi::key_mapping::disarm_voice_native_suppress();
     crate::bridges::xiaomi::voice_meter::set_session(false);
+}
+
+/// 松开的停止动作（点按模式的停止点按 / 按住模式的松开快捷键，时刻为 `stop_at`）发出后，
+/// 异步核对输入法会话真的结束了。
+///
+/// 不占语音边沿：等的这几秒里用户可能已经再次按下。到时限会话窗口还在、且它仍是停止
+/// 动作之前出现的那个（不是用户用键盘另开的），才补发一次停止点按；期间有过新的
+/// 按下/松开就作废，交给那一轮处理。
+///
+/// 按住模式下这一步还兜一个底：微信输入法停在"启动语音输入"（点按开/关）方式时，按住
+/// 再松开只算按了一下，会话不会结束（2026-12-15 实测）。这时代为停止并提示用户去改
+/// 输入法的设置。
+fn verify_voice_session_stopped(app: AppHandle, stop_at: u64, gesture: u64, hold: bool) {
+    use crate::bridges::xiaomi::voice_session_probe::{self as probe, WaitOutcome};
+    /// 正常停止后窗口 1 秒内消失，带文字最长约 4 秒
+    const VERIFY_WAIT: Duration = Duration::from_secs(8);
+
+    let spawned = std::thread::Builder::new()
+        .name("voice-stop-verify".into())
+        .spawn(move || {
+            let superseded = || VOICE_GESTURE.load(Ordering::SeqCst) != gesture;
+            match probe::wait_hidden(VERIFY_WAIT, &superseded) {
+                WaitOutcome::Done => {
+                    log::info!("XIAOMI VOICE release: IME session closed after stop");
+                    return;
+                }
+                WaitOutcome::Aborted => return,
+                WaitOutcome::TimedOut => {}
+            }
+            let visible = probe::snapshot();
+            if !visible.visible || visible.shown_at.is_some_and(|t| t >= stop_at) {
+                log::info!(
+                    "XIAOMI VOICE release: the visible IME session is not the one we stopped; leaving it"
+                );
+                return;
+            }
+            log::warn!(
+                "XIAOMI VOICE release: IME session still active {}s after stop; sending a stop tap",
+                VERIFY_WAIT.as_secs()
+            );
+            let ticket = take_voice_edge_ticket();
+            let _edge_turn = wait_voice_edge_ticket(ticket);
+            if superseded() {
+                return;
+            }
+            if key_mapping::voice_stop_tap(&app, VOICE_TOGGLE_TAP_HOLD_MS, "release-stop-retry")
+                .is_none()
+            {
+                return;
+            }
+            if hold {
+                emit_message(
+                    &app,
+                    "松开语音键后输入法的语音会话没有结束，已代为停止。请把微信输入法的语音输入方式改成“按住说话”",
+                );
+            }
+            if probe::wait_hidden(VERIFY_WAIT, &superseded) == WaitOutcome::Done {
+                log::info!("XIAOMI VOICE release: IME session closed after the retried stop tap");
+            } else {
+                log::warn!(
+                    "XIAOMI VOICE release: IME session STILL active after the retried stop tap"
+                );
+            }
+        });
+    if spawned.is_err() {
+        log::warn!("XIAOMI VOICE release: could not start the stop-verify thread");
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1493,7 +1711,7 @@ fn handle_atvv_audio(state: &Arc<Mutex<AtvvVoiceState>>, payload: &[u8]) {
 
 fn handle_atvv_control(
     app: &AppHandle,
-    gate: &KeyEmitGate,
+    gate: &Arc<KeyEmitGate>,
     state: &Arc<Mutex<AtvvVoiceState>>,
     tx: Option<&windows::Devices::Bluetooth::GenericAttributeProfile::GattCharacteristic>,
     payload: &[u8],

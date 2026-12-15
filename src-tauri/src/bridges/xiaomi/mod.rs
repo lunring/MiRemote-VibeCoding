@@ -12,6 +12,7 @@ pub mod special_keys;
 pub mod tv_gate;
 pub mod voice_pcm;
 pub mod voice_meter;
+pub mod voice_session_probe;
 pub mod raw_mapping;
 pub mod autostart;
 pub mod config;

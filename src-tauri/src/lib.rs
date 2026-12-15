@@ -34,6 +34,11 @@ pub fn should_start_minimized(args: &[String]) -> bool {
     args.iter().any(|a| a.trim() == "--minimized")
 }
 
+/// 构建标识，形如 `0.1.0+7138e5c-dirty`；由 build.rs 在编译期写入
+pub fn build_id() -> &'static str {
+    env!("MRVC_BUILD_ID")
+}
+
 fn focus_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -69,6 +74,27 @@ pub fn run() {
             log::info!("build_profile=debug (开发包)");
             #[cfg(not(debug_assertions))]
             log::info!("build_profile=release");
+            // 先确认跑的是哪个包、从哪启动的：已安装目录里常常还是旧构建。
+            // 未提交的构建 build= 只能到提交号（都是 -dirty），带上 exe 的修改时间才分得清。
+            let (exe, exe_mtime) = std::env::current_exe()
+                .map(|path| {
+                    let mtime = std::fs::metadata(&path)
+                        .and_then(|meta| meta.modified())
+                        .map(|t| {
+                            chrono::DateTime::<chrono::Local>::from(t)
+                                .format("%Y-%m-%d %H:%M:%S")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|_| "?".into());
+                    (path.display().to_string(), mtime)
+                })
+                .unwrap_or_else(|_| ("?".into(), "?".into()));
+            log::info!(
+                "build={} committed={} exe_mtime={} exe={exe}",
+                build_id(),
+                env!("MRVC_BUILD_DATE"),
+                exe_mtime
+            );
 
             // Initialize bridge state
             let bridge_state = bridges::BridgeState::new();
@@ -89,6 +115,8 @@ pub fn run() {
             // 语音电平/波形 UI 事件
             bridges::xiaomi::voice_meter::bind_app(app.handle().clone());
             bridges::xiaomi::conflict_guard::bind_app(app.handle().clone());
+            // 输入法会话窗口的轮询要在第一次按遥控器之前就跑起来，否则认不出微信输入法
+            bridges::xiaomi::voice_session_probe::start();
 
             if let Some(window) = app.get_webview_window("main") {
                 // 关闭窗口：minimize_to_tray=true 则隐藏；false 则真正退出

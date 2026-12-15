@@ -154,7 +154,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<TrayIcon, Box<dyn std::error::Error
         .icon(icon)
         .icon_as_template(false)
         .menu(&menu)
-        .tooltip("MiRemote-VibeCoding")
+        .tooltip(format!("MiRemote-VibeCoding {}", crate::build_id()))
         // 左键还原窗口；右键弹出菜单（Windows 默认）
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| {

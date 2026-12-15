@@ -263,6 +263,9 @@ fn hook_loop() {
                         // 认为 F5 还按着就不认 Ctrl+Win。
                         if down {
                             release_f5_for_downstream_hooks();
+                            // 按住模式按下快捷键前要等这一刻：F5↓ 落在单独的修饰键后面
+                            // 会被输入法当成组合键（Ctrl+F5），不当成按住说话
+                            crate::bridges::xiaomi::key_mapping::note_native_f5_down();
                         }
                         crate::bridges::xiaomi::key_mapping::on_firmware_voice_key(down);
                         Some("voice_f5")

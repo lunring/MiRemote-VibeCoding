@@ -23,8 +23,9 @@ export interface KeyAction {
   value: number | number[] | string | null;
 }
 
-export type TriggerMode = "Toggle";
-/** 固定点按模式：按下/松开遥控器 Mic 时各点按一次输入法快捷键。 */
+/** 语音触发方式，要和微信输入法的“语音输入方式”配对：
+ *  Toggle = 点按开/关（输入法选“启动语音输入”）；HoldToTalk = 按住说话（输入法选“按住说话”）。 */
+export type TriggerMode = "Toggle" | "HoldToTalk";
 
 export interface DeviceConfig {
   button_aliases: Record<string, string>;
