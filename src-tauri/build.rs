@@ -24,9 +24,15 @@ fn emit_build_id() {
         println!("cargo:rustc-env=MRVC_BUILD_DATE=unknown");
         return;
     };
-    let dirty = git(&["status", "--porcelain", "--untracked-files=no"])
-        .map(|s| !s.is_empty())
-        .unwrap_or(false);
+    // 有没有未提交的改动。用 diff 而不是 status：`tauri build` 会把 Cargo.toml 按原内容重写
+    // 一遍（换成 LF 换行），在 core.autocrlf=true 的机器上 status 会把它报成"已修改"，diff
+    // 则认得出内容没变（2026-12-15 实测：刚检出或还原过的仓库，构建出来全是 -dirty）。
+    // 不带路径，比较整个仓库；退出码 0 表示干净，其余一律按有改动算。
+    let dirty = Command::new("git")
+        .args(["diff", "--quiet", "HEAD"])
+        .status()
+        .map(|status| status.code() != Some(0))
+        .unwrap_or(true);
     let date = git(&["log", "-1", "--format=%cd", "--date=short"]).unwrap_or_default();
 
     let dirty_flag = if dirty { "-dirty" } else { "" };
