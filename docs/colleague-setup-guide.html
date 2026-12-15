@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MiRemote-VibeCoding 安装使用说明（WorkBuddy 场景）</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body {
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    line-height: 1.75; color: #24292f; background: #f6f8fa;
+    max-width: 860px; margin: 0 auto; padding: 24px 16px 64px;
+  }
+  .paper { background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 32px 40px; }
+  h1 { font-size: 1.5em; border-bottom: 2px solid #0969da; padding-bottom: 12px; }
+  h2 { font-size: 1.2em; border-bottom: 1px solid #d8dee4; padding-bottom: 6px; margin-top: 2.2em; }
+  code { background: #eff1f3; border-radius: 4px; padding: 2px 6px; font-size: 0.9em; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 0.95em; }
+  th, td { border: 1px solid #d8dee4; padding: 8px 12px; text-align: left; vertical-align: top; }
+  th { background: #f6f8fa; }
+  blockquote { border-left: 4px solid #0969da; margin: 12px 0; padding: 4px 16px; background: #f1f8ff; border-radius: 0 6px 6px 0; }
+  .warn { border-left-color: #d29922; background: #fff8c5; }
+  ul, ol { padding-left: 1.6em; }
+  li { margin: 4px 0; }
+  .star { color: #cf222e; font-weight: 700; }
+  @media print { body { background: #fff; padding: 0; } .paper { border: none; } }
+</style>
+</head>
+<body>
+<div class="paper">
+
+<h1>MiRemote-VibeCoding 安装使用说明（WorkBuddy 场景）</h1>
+
+<blockquote>遇到问题先看文末"常见问题"，解决不了再联系部署人。<br>
+带 <span class="star">★</span> 的步骤需要管理员权限（UAC 弹窗点"是"）。</blockquote>
+
+<h2>一、这个工具是什么（30 秒版）</h2>
+<p>小米遥控器 2 Pro 的 Windows 桥接工具，把它变成一把<strong>无线键盘 + 无线麦克风</strong>：</p>
+<ul>
+  <li>按住遥控器 <strong>Mic 键</strong>说话 → 微信输入法识别 → 文字自动打进<strong>你当前光标所在的输入框</strong></li>
+  <li>方向、确认、返回等按键映射为键盘按键</li>
+  <li>语音在微信输入法本地完成识别，本工具不联网、不碰你的任何账号和聊天内容</li>
+</ul>
+<p><strong>它不关心你用什么软件</strong>：WorkBuddy、浏览器、微信、IDE 都一样，文字只进"当前焦点输入框"。在 WorkBuddy 里用语音打字，就是"点一下 WorkBuddy 的输入框，然后说话"。</p>
+
+<h2>二、获取安装包</h2>
+<p>部署人会发来一个<strong>交接压缩包</strong>（微信/内网传输均可），解压即用，<strong>不需要访问任何外部网站</strong>。压缩包内含：</p>
+<ul>
+  <li>安装程序（<code>MiRemote-VibeCoding_x.x.x_x64-setup.exe</code>）</li>
+  <li>本说明（<code>使用说明.html</code>，双击即可在浏览器打开）</li>
+</ul>
+<table>
+  <tr><th>内容</th><th>获取方式</th></tr>
+  <tr><td>本工具安装程序</td><td>交接压缩包内</td></tr>
+  <tr><td>微信输入法</td><td>微信输入法官网下载（唯一需要联网下载的东西）</td></tr>
+  <tr><td>VB-CABLE 虚拟声卡驱动</td><td><strong>无需下载</strong>，安装包已内置，支持完全离线安装（见第五节）</td></tr>
+</table>
+
+<h2>三、安装前检查（5 分钟）</h2>
+<table>
+  <tr><th>检查项</th><th>说明</th></tr>
+  <tr><td>系统</td><td>Windows 10/11 x64</td></tr>
+  <tr><td><span class="star">★</span> 管理员权限</td><td>装声卡驱动和首次启用 HID 接管时会有 UAC 弹窗，需要能点"是"；没有则先找 IT</td></tr>
+  <tr><td>蓝牙</td><td>电脑内置蓝牙或 USB 蓝牙适配器均可</td></tr>
+  <tr><td>网络</td><td>只有下载微信输入法需要联网；安装包由部署人提供，驱动安装全程可离线</td></tr>
+</table>
+<blockquote class="warn"><strong><span class="star">★</span> 公司电脑特别注意（重要）</strong>：本工具会<br>
+（a）安装 VB-CABLE 虚拟声卡驱动；<br>
+（b）首次启用 HID 接管时，以管理员权限向遥控器对应的 <code>WUDFHost.exe</code> 注入<strong>已校验的</strong> Frida Gadget，用于读取和接管遥控器 HID 报告。<br>
+如果公司装有终端安全软件（EDR/杀毒），这两步有可能被拦截或触发告警——<strong>这属于预期行为，不是病毒</strong>，但请提前和 IT 确认是否允许，避免事后解释。</blockquote>
+
+<h2>四、安装步骤（一次性，约 15 分钟）</h2>
+<ol>
+  <li><strong>安装微信输入法</strong>，并在输入法列表里能找到它。</li>
+  <li><strong>配对遥控器</strong>：Windows 设置 → 蓝牙和其他设备 → 添加设备，按遥控器说明进入配对模式。</li>
+  <li><strong>安装本工具</strong>：解压交接压缩包，运行里面的安装程序（<code>*-setup.exe</code>）。</li>
+  <li><strong>安装 VB-CABLE 驱动</strong>：见下一节，推荐直接用应用内的自动安装。</li>
+  <li><strong>配置微信输入法语音输入（最容易出错的一步）</strong>：
+    <ul>
+      <li>打开微信输入法的语音输入设置；</li>
+      <li><strong>语音输入方式</strong>和本软件的<strong>触发方式</strong>必须配成一对。两种都能用，选一种：
+        <table>
+          <tr><th>方案</th><th>微信输入法 · 语音输入方式</th><th>本软件 · 触发方式</th></tr>
+          <tr><td>A（默认）</td><td>启动语音输入</td><td>点按开/关</td></tr>
+          <tr><td>B</td><td>按住说话</td><td>按住说话</td></tr>
+        </table>
+      </li>
+      <li>方案 A：本软件不用改设置（默认就是点按开/关）；</li>
+      <li>方案 B：在本软件左侧菜单打开「小米遥控器 2 Pro」页面，把「按键映射」区域里的<strong>触发方式</strong>改成「按住说话」；</li>
+      <li>两种方案下，微信语音快捷键都设为 <strong>左 Ctrl + 左 Win</strong>（须与本软件默认一致；如果改用其他快捷键，本软件里的 Mic 映射也必须改成一样的，做法见本软件的「输入法设置」按钮）；</li>
+      <li>语音输入的麦克风设备选 <strong>CABLE Output (VB-Audio Virtual Cable)</strong>。</li>
+    </ul>
+  </li>
+  <li><strong>连接遥控器</strong>：回到本软件点「连接」。首次启用 HID 接管会弹一次 UAC（<span class="star">★</span>），之后不会反复弹。</li>
+</ol>
+
+<h2>五、VB-CABLE 虚拟声卡驱动的安装</h2>
+<p>VB-CABLE 是第三方免费虚拟声卡（VB-Audio 出品），负责把遥控器的麦克风声音送给微信输入法。三种安装方式按顺序尝试：</p>
+
+<h3>方式一：应用内自动安装（推荐，可完全离线）</h3>
+<ol>
+  <li>本工具安装包已<strong>内置</strong> <code>VBCABLE_Driver_Pack45.zip</code>（自动校验 SHA-256）；</li>
+  <li>应用界面点「虚拟声卡检测与修复」，未检测到 VB-CABLE 时按提示自动安装；</li>
+  <li>自动流程 = 解压 → 校验 → <span class="star">★</span>弹 UAC 提权安装 → 把默认麦克风切到 <strong>CABLE Output</strong>；</li>
+  <li>首次会为<strong>当前用户</strong>开启"麦克风隐私授权"并备份原状态（不改系统全局设置）；</li>
+  <li>若提示需要<strong>重启</strong>：重启后登录时自动完成收尾并把默认麦克风切好，无需手动再做。</li>
+</ol>
+
+<h3>方式二：手动安装（自动安装失败时，如 UAC 被拒、被安全软件拦截）</h3>
+<ol>
+  <li>找到驱动包：右键本工具快捷方式 →「打开文件位置」，在安装目录的 <code>assets\xiaomi\VBCABLE_Driver_Pack45.zip</code>；或向部署人索取；</li>
+  <li>解压后右键 <code>VBCABLE_Setup_x64.exe</code> → <strong>以管理员身份运行</strong> → 点 <code>Install Driver</code>；</li>
+  <li>若提示重启则重启；</li>
+  <li>设置 → 系统 → 声音 → 输入，把输入设备选为 <strong>CABLE Output (VB-Audio Virtual Cable)</strong>。</li>
+</ol>
+
+<h3>方式三：官网下载最新版</h3>
+<p><a href="https://www.vb-audio.com/Cable/">vb-audio.com/Cable</a> → 下载 <code>Download CABLE</code> 压缩包，安装步骤同方式二。<br>
+公司网络若拦截 vb-audio.com，直接用方式一/二即可（驱动包已内置，不依赖网络）。</p>
+
+<h3>卸载与还原（不想用了）</h3>
+<ul>
+  <li>运行 VB-CABLE 安装包（或安装目录中的卸载程序）→ <code>Uninstall</code>；</li>
+  <li>手动把默认麦克风改回原来的设备；</li>
+  <li>麦克风隐私授权只改了当前用户，可在 设置 → 隐私和安全性 → 麦克风 手动改回。</li>
+</ul>
+
+<h2>六、日常使用（配合 WorkBuddy）</h2>
+<ol>
+  <li>打开 WorkBuddy，<strong>点一下它的输入框</strong>，确认光标在里面；</li>
+  <li>切换输入法到<strong>微信输入法</strong>（Win + 空格）；</li>
+  <li><strong>按住遥控器 Mic 键说话</strong>（期间保持按住）；</li>
+  <li><strong>松开 Mic 键</strong>：软件留一点尾音后结束识别，文字随即上屏到 WorkBuddy 输入框；</li>
+  <li>不用时从<strong>系统托盘</strong>退出本软件即可。</li>
+</ol>
+<p>两种触发方式（第四节第 5 步的方案 A / B）下遥控器的用法完全一样：按住说话、松开结束，区别只在配置。</p>
+<blockquote>小技巧：说话时看微信输入法的语音浮条。浮条出现说明链路通了；没浮条先查快捷键和输入法（见下表）。</blockquote>
+<blockquote class="warn"><strong>用了方案 B（按住说话）请注意</strong>：说话期间 Ctrl 和 Win 一直处于按住状态，这时再按遥控器上的其它键或键盘，会被系统当成组合键（例如「确定」变成 Ctrl + Win + Enter，这是打开 Windows"讲述人"的快捷键）。录音期间只按着 Mic 键，松开后再按别的。另外两次语音之间至少隔半秒再按，微信输入法在快捷键松开后的一小段时间里不认下一次按下。</blockquote>
+
+<h2>七、常见问题</h2>
+<table>
+  <tr><th>现象</th><th>排查顺序</th></tr>
+  <tr><td>按 Mic 没反应、没有语音浮条</td><td>① 当前输入法是否为微信输入法；② 微信输入法的"语音输入方式"和本软件的"触发方式"是否配成了一对（见第四节第 5 步）；③ 快捷键是否与第四节一致，有无被 WorkBuddy / 其他热键软件占用；④ 本软件是否已「连接」遥控器</td></tr>
+  <tr><td>松开 Mic 后语音停不下来 / 语音刚开始就结束</td><td>两边的方式没配成一对。停不下来：输入法是"启动语音输入"而本软件是"按住说话"（软件会在 8 秒后代为停止并提示）；刚开始就结束：输入法是"按住说话"而本软件是"点按开/关"。按第四节第 5 步改成一对</td></tr>
+  <tr><td>浮条出现但不出字 / 乱码</td><td>① 微信输入法语音麦克风是否 = CABLE Output；② 应用内「虚拟声卡检测与修复」重探一次</td></tr>
+  <tr><td>自动装驱动失败 / UAC 弹不了</td><td>用第五节方式二手动安装；账号无管理员权限的先找 IT</td></tr>
+  <tr><td>装完驱动重启后仍无声音</td><td>① 默认输入设备是否为 CABLE Output；② 设置 → 隐私和安全性 → 麦克风，允许桌面应用访问</td></tr>
+  <tr><td>公司杀毒软件报毒/告警</td><td>多为 Frida Gadget 注入或 VB-CABLE 驱动安装触发，属预期行为；联系部署人和 IT 白名单处理</td></tr>
+  <tr><td>遥控器音量等按键行为怪异</td><td>属按键抑制/接管范围问题，联系部署人，附上应用内诊断日志</td></tr>
+  <tr><td>其他</td><td>本软件自带语音链路全维度诊断，把诊断输出发给部署人</td></tr>
+</table>
+
+</div>
+</body>
+</html>

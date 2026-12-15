@@ -1,0 +1,74 @@
+# 在 GitHub 的 Windows runner 上构建安装包，并按需发布 Release。
+#
+#   推送 v* 标签（如 v0.1.0） → 构建并创建 GitHub Release（草稿），安装包挂为 Release 资产
+#   在 Actions 页手动运行       → 只构建，安装包作为本次运行的 artifact 下载，不发布
+#
+# 标签必须指向已包含本文件的提交；安装包文件名里的版本号取自 src-tauri/tauri.conf.json 的 version。
+# runner 默认用 MSVC 工具链（本机日常构建用的是 GNU），产物依赖 VC++ 运行库，见下方 releaseBody。
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+# 创建 Release、上传资产需要仓库写权限
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+
+      # package-lock.json 里的下载地址全部指向国内镜像 npmmirror。
+      # 海外 runner 改从官方源拉取：只替换主机名，完整性校验不变。
+      - name: Install frontend dependencies
+        run: npm ci --replace-registry-host=always
+
+      - name: Build and release
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # 标签触发时用被推送的标签名；手动运行时留空，即不创建 Release
+          tagName: ${{ github.event_name == 'push' && github.ref_name || '' }}
+          releaseName: MiRemote-VibeCoding v__VERSION__
+          # 先存为草稿：下载安装包验证无误后，再到 Releases 页手动点 Publish release
+          releaseDraft: true
+          prerelease: false
+          # __VERSION__ 会被替换成应用版本号
+          releaseBody: |
+            ## 安装
+
+            在下方 Assets 下载并运行（Windows 10/11 x64）：
+
+            - `MiRemote-VibeCoding___VERSION___x64-setup.exe` —— NSIS 安装包（推荐）
+            - `MiRemote-VibeCoding___VERSION___x64_zh-CN.msi` —— MSI 安装包
+
+            使用前请按 README 的「语音输入说明」配置微信输入法和 VB-CABLE。
+
+            > 安装包未做代码签名，SmartScreen 可能提示“未知发布者”。
+            > 程序依赖 Visual C++ 运行库；若启动时提示缺少 `VCRUNTIME140.dll`，
+            > 请安装 [VC++ 运行库（x64）](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
+          # 项目未使用 updater 插件
+          uploadUpdaterJson: false
+          # 手动运行时把安装包作为 artifact 上传
+          uploadWorkflowArtifacts: ${{ github.event_name == 'workflow_dispatch' }}
