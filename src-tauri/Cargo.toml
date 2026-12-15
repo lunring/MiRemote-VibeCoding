@@ -1,6 +1,6 @@
 [package]
 name = "mi-remote-vibecoding"
-version = "0.1.0"
+version = "0.2.0"
 description = "MiRemote-VibeCoding — 小米遥控器 2 Pro 的 Windows 微信语音输入桥接工具"
 authors = ["lunring"]
 edition = "2021"

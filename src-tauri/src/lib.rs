@@ -34,7 +34,7 @@ pub fn should_start_minimized(args: &[String]) -> bool {
     args.iter().any(|a| a.trim() == "--minimized")
 }
 
-/// 构建标识，形如 `0.1.0+7138e5c-dirty`；由 build.rs 在编译期写入
+/// 构建标识，形如 `0.2.0+7138e5c-dirty`；由 build.rs 在编译期写入
 pub fn build_id() -> &'static str {
     env!("MRVC_BUILD_ID")
 }
