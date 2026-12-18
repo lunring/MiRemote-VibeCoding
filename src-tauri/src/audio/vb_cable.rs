@@ -518,9 +518,10 @@ pub fn install_embedded() -> Result<VoiceEnvActionResult, String> {
 pub fn open_download_page() -> Result<VoiceEnvActionResult, String> {
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", DOWNLOAD_PAGE_URL])
-            .spawn()
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", DOWNLOAD_PAGE_URL]);
+        crate::win_console::hide(&mut cmd);
+        cmd.spawn()
             .map_err(|e| format!("打开下载页失败: {e}"))?;
     }
     #[cfg(not(target_os = "windows"))]
@@ -540,9 +541,10 @@ pub fn open_download_page() -> Result<VoiceEnvActionResult, String> {
 pub fn open_download_zip() -> Result<VoiceEnvActionResult, String> {
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", DOWNLOAD_ZIP_URL])
-            .spawn()
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", DOWNLOAD_ZIP_URL]);
+        crate::win_console::hide(&mut cmd);
+        cmd.spawn()
             .map_err(|e| format!("打开下载链接失败: {e}"))?;
     }
     #[cfg(not(target_os = "windows"))]

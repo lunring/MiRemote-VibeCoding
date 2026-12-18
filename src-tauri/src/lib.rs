@@ -4,6 +4,7 @@ pub mod ipc;
 pub mod audio;
 pub mod logging;
 pub mod webview_guard;
+pub mod win_console;
 
 use tauri::{Manager, RunEvent};
 

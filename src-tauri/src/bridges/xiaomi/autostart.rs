@@ -149,8 +149,10 @@ fn set_startup_shortcut(enable: bool) -> Result<(), String> {
             .to_string()
             .replace('\'', "''"),
     );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ps])
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-Command", &ps]);
+    crate::win_console::hide(&mut cmd);
+    let out = cmd
         .output()
         .map_err(|e| format!("powershell: {e}"))?;
     if !out.status.success() {

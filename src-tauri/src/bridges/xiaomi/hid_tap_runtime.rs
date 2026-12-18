@@ -153,17 +153,18 @@ fn write_verified_text(path: &Path, content: &str) -> Result<(), String> {
 fn lock_runtime_acl(path: &Path) -> Result<(), String> {
     fn apply(target: &Path, directory: bool) -> Result<(), String> {
         let suffix = if directory { "(OI)(CI)" } else { "" };
-        let output = Command::new("icacls.exe")
-            .arg(target)
-            .args([
-                "/inheritance:r",
-                "/grant:r",
-                &format!("*S-1-5-18:{suffix}F"),
-                &format!("*S-1-5-32-544:{suffix}F"),
-                &format!("*S-1-5-32-545:{suffix}RX"),
-                "/C",
-                "/Q",
-            ])
+        let mut cmd = Command::new("icacls.exe");
+        cmd.arg(target).args([
+            "/inheritance:r",
+            "/grant:r",
+            &format!("*S-1-5-18:{suffix}F"),
+            &format!("*S-1-5-32-544:{suffix}F"),
+            &format!("*S-1-5-32-545:{suffix}RX"),
+            "/C",
+            "/Q",
+        ]);
+        crate::win_console::hide(&mut cmd);
+        let output = cmd
             .output()
             .map_err(|e| format!("icacls spawn failed: {e}"))?;
         if !output.status.success() {

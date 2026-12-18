@@ -231,10 +231,10 @@ fn pids_holding_port(port: u16, proto: &str) -> HashSet<u32> {
         } else {
             "tcp"
         };
-        let Ok(output) = std::process::Command::new("netstat")
-            .args(["-ano", "-p", proto_arg])
-            .output()
-        else {
+        let mut cmd = std::process::Command::new("netstat");
+        cmd.args(["-ano", "-p", proto_arg]);
+        crate::win_console::hide(&mut cmd);
+        let Ok(output) = cmd.output() else {
             return out;
         };
         let text = String::from_utf8_lossy(&output.stdout);

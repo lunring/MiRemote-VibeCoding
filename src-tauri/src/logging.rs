@@ -194,9 +194,10 @@ pub fn open_log_in_editor() -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path.to_string_lossy()])
-            .spawn()
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", &path.to_string_lossy()]);
+        crate::win_console::hide(&mut cmd);
+        cmd.spawn()
             .map_err(|e| format!("打开日志失败: {e}"))?;
         return Ok(());
     }
